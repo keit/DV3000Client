@@ -11,7 +11,7 @@ let package = Package(
     name: "DV3KClient",
     platforms: [.macOS(.v14)],
     products: [
-        .executable(name: "dv3k-listen", targets: ["dv3k-listen"]),
+        .executable(name: "dv3k-cli", targets: ["dv3k-cli"]),
     ],
     targets: [
         .target(
@@ -35,9 +35,9 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "dv3k-listen",
+            name: "dv3k-cli",
             dependencies: ["DV3KCore"],
-            path: "macos/Sources/dv3k-listen",
+            path: "macos/Sources/dv3k-cli",
             swiftSettings: [.interoperabilityMode(.Cxx)]
         ),
     ],

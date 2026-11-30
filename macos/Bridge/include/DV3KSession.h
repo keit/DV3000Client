@@ -6,9 +6,10 @@
 // std::string, char, int and plain pointers -- no std::function, threads
 // or core headers. Everything else stays in DV3KSession.cpp.
 //
-// Audio comes out through readAudio(), which Core Audio's render callback
-// pulls from, instead of a callback into Swift: the vocoder's reply thread
-// fills a lock-free ring buffer and the render thread drains it.
+// Audio crosses through lock-free ring buffers rather than callbacks into
+// Swift: received audio comes out through readAudio(), which Core Audio's
+// render callback pulls from, and mic audio goes in through
+// writeCapture(), from the input tap.
 
 #include <memory>
 #include <string>
@@ -22,7 +23,12 @@ public:
     // Returns an error message, or "" on success.
     std::string openThumbDV(const std::string &device);
 
-    // Links to a DExtra (XLX/XRF) reflector module and starts receiving.
+    // The TX message sent in what we transmit (D-Star slow data, up to 20
+    // characters). Set before connectDExtra().
+    void setTxMessage(const std::string &message);
+
+    // Links to a DExtra (XLX/XRF) reflector module and starts receiving,
+    // and transmitting whenever PTT is on.
     // host is a name or IP address (port 30001). Returns an error, or "".
     std::string connectDExtra(const std::string &host, char module, const std::string &callsign, char myModule);
 
@@ -36,6 +42,16 @@ public:
     // inserted between them.
     int readAudio(float *out, int frames);
 
+    // Input tap thread: mic samples, 8 kHz 16-bit mono, any amount at a
+    // time. Only used while PTT is on; the rest is thrown away, so a
+    // transmission starts with what's said after the press.
+    void writeCapture(const short *samples, int count);
+
+    // PTT, from any thread. Polled every 20 ms: on starts a transmission,
+    // off ends it after the frames still being encoded.
+    void setPtt(bool on);
+    bool ptt() const;
+
     // Records every decoded frame, as it arrives, to a WAV file (8 kHz,
     // 16-bit mono, the same recorder as the Linux app's Record button).
     // Overs follow each other without the silence between them. Returns an
@@ -46,8 +62,9 @@ public:
     // Next line for the log (received headers, link state), or "" if none.
     std::string nextEvent();
 
-    // The ThumbDV's recent decode round trip in milliseconds (0 when idle).
+    // The ThumbDV's recent round trips in milliseconds (0 when idle).
     double decodeRoundTripMs() const;
+    double encodeRoundTripMs() const;
 
 private:
     struct Impl;

@@ -1,15 +1,26 @@
 import AudioToolbox
 import CoreAudio
 
-// Core Audio output devices, so a session can play somewhere other than
-// the system default (e.g. a Multi-Output Device that also feeds BlackHole).
-struct OutputDevice {
+// Core Audio devices, so a session can play and record somewhere other than
+// the system defaults (e.g. a Multi-Output Device that also feeds BlackHole).
+struct AudioDevice {
     let id: AudioDeviceID
     let name: String
 }
 
 enum AudioDevices {
-    static func outputs() -> [OutputDevice] {
+    enum Direction {
+        case input, output
+
+        var scope: AudioObjectPropertyScope {
+            self == .input ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput
+        }
+        var defaultSelector: AudioObjectPropertySelector {
+            self == .input ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice
+        }
+    }
+
+    static func devices(_ direction: Direction) -> [AudioDevice] {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -23,14 +34,14 @@ enum AudioDevices {
             return []
         }
         return ids.compactMap { id in
-            guard outputChannels(of: id) > 0, let name = name(of: id) else { return nil }
-            return OutputDevice(id: id, name: name)
+            guard channels(of: id, direction) > 0, let name = name(of: id) else { return nil }
+            return AudioDevice(id: id, name: name)
         }
     }
 
-    static func defaultOutputName() -> String? {
+    static func defaultName(_ direction: Direction) -> String? {
         var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mSelector: direction.defaultSelector,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain)
         var id = AudioDeviceID(0)
@@ -41,12 +52,39 @@ enum AudioDevices {
         return name(of: id)
     }
 
-    // Points an AVAudioEngine output node's audio unit at device. Call
-    // before the engine starts.
-    static func use(_ device: OutputDevice, on outputUnit: AudioUnit) -> Bool {
+    // Points an AVAudioEngine input or output node's audio unit at device.
+    // Call before the engine starts.
+    static func use(_ device: AudioDevice, on unit: AudioUnit) -> Bool {
         var id = device.id
-        return AudioUnitSetProperty(outputUnit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+        return AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
                                     &id, UInt32(MemoryLayout<AudioDeviceID>.size)) == noErr
+    }
+
+    struct Format {
+        let sampleRate: Double
+        let channels: Int
+    }
+
+    // The device's own format: every channel it has, at its current rate.
+    // Not an AVAudioFormat, which can't describe more than 2 channels
+    // without a channel layout (the Scarlett 2i2 has 4 inputs).
+    static func format(of device: AudioDevice, _ direction: Direction) -> Format? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var rate = Float64(0)
+        var size = UInt32(MemoryLayout<Float64>.size)
+        let count = channels(of: device.id, direction)
+        guard AudioObjectGetPropertyData(device.id, &address, 0, nil, &size, &rate) == noErr, rate > 0, count > 0 else {
+            return nil
+        }
+        return Format(sampleRate: rate, channels: count)
+    }
+
+    static func defaultDevice(_ direction: Direction) -> AudioDevice? {
+        guard let name = defaultName(direction) else { return nil }
+        return devices(direction).first { $0.name == name }
     }
 
     private static func name(of id: AudioDeviceID) -> String? {
@@ -60,10 +98,10 @@ enum AudioDevices {
         return name.takeRetainedValue() as String
     }
 
-    private static func outputChannels(of id: AudioDeviceID) -> Int {
+    private static func channels(of id: AudioDeviceID, _ direction: Direction) -> Int {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyStreamConfiguration,
-            mScope: kAudioDevicePropertyScopeOutput,
+            mScope: direction.scope,
             mElement: kAudioObjectPropertyElementMain)
         var size: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr, size > 0 else { return 0 }

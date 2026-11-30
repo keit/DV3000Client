@@ -2,3 +2,7 @@ build/
 .claude/
 *.pcap
 screenshot.png
+
+# macOS Swift package build output
+.build/
+.swiftpm/

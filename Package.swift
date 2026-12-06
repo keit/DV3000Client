@@ -11,6 +11,7 @@ let package = Package(
     name: "DV3KClient",
     platforms: [.macOS(.v14)],
     products: [
+        .executable(name: "DV3KClient", targets: ["DV3KClient"]),
         .executable(name: "dv3k-cli", targets: ["dv3k-cli"]),
     ],
     targets: [
@@ -25,6 +26,8 @@ let package = Package(
                 "src/vocoder_pipeline.cpp",
                 "src/dextra_client.cpp",
                 "src/wav_recorder.cpp",
+                "src/xlx_directory.cpp",
+                "src/http_get.cpp",
                 "macos/Bridge/DV3KSession.cpp",
             ],
             publicHeadersPath: "macos/Bridge/include",
@@ -34,9 +37,24 @@ let package = Package(
                 .define("serialdv_STATIC"),
             ]
         ),
+        // Core Audio plumbing shared by the app and the CLI.
+        .target(
+            name: "DV3KAudio",
+            dependencies: ["DV3KCore"],
+            path: "macos/Sources/DV3KAudio",
+            swiftSettings: [.interoperabilityMode(.Cxx)]
+        ),
+        // The SwiftUI app.
+        .executableTarget(
+            name: "DV3KClient",
+            dependencies: ["DV3KCore", "DV3KAudio"],
+            path: "macos/Sources/DV3KClient",
+            resources: [.copy("Resources/DExtra_Hosts.txt")],
+            swiftSettings: [.interoperabilityMode(.Cxx)]
+        ),
         .executableTarget(
             name: "dv3k-cli",
-            dependencies: ["DV3KCore"],
+            dependencies: ["DV3KCore", "DV3KAudio"],
             path: "macos/Sources/dv3k-cli",
             swiftSettings: [.interoperabilityMode(.Cxx)]
         ),

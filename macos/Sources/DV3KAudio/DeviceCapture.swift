@@ -13,13 +13,13 @@ final class DeviceCapture: @unchecked Sendable {
     let device: AudioDevice
     let channel: Int // from 0
     let format: AudioDevices.Format // the device's: all channels, its rate
-    private let listener: Listener
+    private let box: SessionBox
     private let mono: AVAudioPCMBuffer
     private let output: AVAudioPCMBuffer
     private let converter: AVAudioConverter
     private var procID: AudioDeviceIOProcID?
 
-    init?(device: AudioDevice, channel: Int, listener: Listener) {
+    init?(device: AudioDevice, channel: Int, box: SessionBox) {
         guard let format = AudioDevices.format(of: device, .input), channel < format.channels,
               let monoFormat = AVAudioFormat(standardFormatWithSampleRate: format.sampleRate, channels: 1),
               let outFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 8000, channels: 1, interleaved: true),
@@ -30,7 +30,7 @@ final class DeviceCapture: @unchecked Sendable {
         self.device = device
         self.channel = channel
         self.format = format
-        self.listener = listener
+        self.box = box
         self.mono = mono
         self.output = output
         self.converter = converter
@@ -88,7 +88,7 @@ final class DeviceCapture: @unchecked Sendable {
             return mono
         }
         if error == nil, output.frameLength > 0, let samples = output.int16ChannelData?[0] {
-            listener.session.writeCapture(samples, Int32(output.frameLength))
+            box.session.writeCapture(samples, Int32(output.frameLength))
         }
     }
 }

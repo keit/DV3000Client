@@ -1,8 +1,12 @@
 #include "DV3KSession.h"
 
 #include <atomic>
+#include <cmath>
+#include <cstdlib>
 #include <chrono>
+#include <algorithm>
 #include <deque>
+#include <sstream>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -11,6 +15,7 @@
 #include "dvcontroller.h"
 #include "vocoder_pipeline.h"
 #include "wav_recorder.h"
+#include "xlx_directory.h"
 
 namespace {
 
@@ -57,6 +62,8 @@ constexpr size_t kFrame = SerialDV::MBE_AUDIO_BLOCK_SIZE;       // 160 samples, 
 constexpr size_t kStartSamples = 6 * kFrame;                    // 120 ms, as kPlaybackStartFrames on Linux
 constexpr auto kFramePeriod = std::chrono::milliseconds(20);
 
+double toDb(int peak) { return peak > 0 ? 20 * std::log10(peak / 32768.0) : -120.0; }
+
 std::string trimmed(const std::string &s) {
     size_t end = s.find_last_not_of(' ');
     return end == std::string::npos ? std::string() : s.substr(0, end + 1);
@@ -79,12 +86,16 @@ struct DV3KSession::Impl {
     // that much plus a frame buffered, or a batch arriving a little late
     // would leave it without a frame to send at its next 20 ms tick.
     std::atomic<size_t> largestBatch{kFrame};
+    std::atomic<int> micPeak{0}; // latest batch's, 0..32767
 
     audio::WavRecorder recorder; // written on the vocoder's reply thread
     std::string txMessage;
 
     std::mutex eventMutex;
-    std::deque<std::string> events;
+    std::deque<DV3KEvent> events;
+
+    // steady_clock ticks of the last decoded frame, 0 before the first.
+    std::atomic<int64_t> lastReceive{0};
 
     // Declared in construction order; stop() tears them down in reverse.
     std::unique_ptr<SerialDV::DVController> dv;
@@ -93,9 +104,27 @@ struct DV3KSession::Impl {
     std::thread network;
     std::thread transmitter;
 
-    void post(std::string line) {
+    void post(DV3KEvent event) {
         std::lock_guard<std::mutex> lock(eventMutex);
-        events.push_back(std::move(line));
+        events.push_back(std::move(event));
+    }
+
+    void post(std::string line, int kind = DV3KEvent::Log) {
+        DV3KEvent event;
+        event.kind = kind;
+        event.text = std::move(line);
+        post(std::move(event));
+    }
+
+    static DV3KEvent headerEvent(int kind, const dextra::DStarHeader &h) {
+        DV3KEvent event;
+        event.kind = kind;
+        event.myCall = trimmed(h.myCall);
+        event.myCall2 = trimmed(h.myCall2);
+        event.urCall = trimmed(h.urCall);
+        event.rpt1 = trimmed(h.rpt1);
+        event.rpt2 = trimmed(h.rpt2);
+        return event;
     }
 
     // Same shape as dextra::captureThread on Linux: PTT polled once per
@@ -115,11 +144,13 @@ struct DV3KSession::Impl {
         size_t drainLeft = 0; // frames still to send after a release
         uint16_t streamId = 0;
         unsigned int frames = 0;
+        int txPeak = 0;
         short pcm[kFrame];
         dextra::DextraClient *c = client.get();
 
         auto sendFrame = [&] {
             capture.pop(pcm, kFrame);
+            for (short v : pcm) txPeak = std::max(txPeak, std::abs(int(v)));
             uint16_t id = streamId;
             if (vocoder->encode(pcm, [c, id](const uint8_t *ambe) { c->sendLiveTxFrame(id, ambe); })) frames++;
         };
@@ -128,8 +159,13 @@ struct DV3KSession::Impl {
             vocoder->drain();
             c->endLiveTx(streamId);
             transmitting = false;
-            post("TX end (" + std::to_string(frames) + " frames, " + std::to_string(frames * 20 / 1000.0).substr(0, 4) +
-                 " s)");
+            DV3KEvent event;
+            event.kind = DV3KEvent::TxEnd;
+            event.seconds = frames * 0.02;
+            event.peakDb = toDb(txPeak);
+            event.text = "TX end (" + std::to_string(frames) + " frames, " + std::to_string(event.seconds).substr(0, 4) +
+                         " s, mic peak " + std::to_string(int(std::lround(event.peakDb))) + " dBFS)";
+            post(std::move(event));
         };
 
         auto next = std::chrono::steady_clock::now();
@@ -153,7 +189,8 @@ struct DV3KSession::Impl {
                 buffering = true;
                 drainLeft = 0;
                 frames = 0;
-                post("TX start");
+                txPeak = 0;
+                post("TX start", DV3KEvent::TxStart);
             }
 
             if (!pressed) {
@@ -234,22 +271,27 @@ std::string DV3KSession::connectDExtra(const std::string &host, char module, con
             for (size_t i = 0; i < kFrame; i++) samples[i] = pcm[i] / 32768.0f;
             impl->playback.push(samples, kFrame);
             impl->recorder.write(pcm, kFrame);
+            impl->lastReceive = std::chrono::steady_clock::now().time_since_epoch().count();
         },
         nullptr);
     client->setVocoder(s.vocoder.get());
     client->setIdentity(callsign, myModule);
     client->setTxMessage(s.txMessage);
     client->setHeaderSink([impl](const dextra::DStarHeader &h) {
-        std::string my = trimmed(h.myCall);
-        std::string my2 = trimmed(h.myCall2);
-        impl->post("RX " + my + (my2.empty() ? "" : "/" + my2) + "  UR " + trimmed(h.urCall) + "  RPT1 " +
-                   trimmed(h.rpt1) + "  RPT2 " + trimmed(h.rpt2));
+        DV3KEvent event = Impl::headerEvent(DV3KEvent::RxHeader, h);
+        event.text = "RX " + event.myCall + (event.myCall2.empty() ? "" : "/" + event.myCall2) + "  UR " +
+                     event.urCall + "  RPT1 " + event.rpt1 + "  RPT2 " + event.rpt2;
+        impl->post(std::move(event));
     });
     client->setTxMessageSink([impl](const dextra::DStarHeader &h, const std::string &message) {
-        impl->post("   " + trimmed(h.myCall) + " TX message: \"" + message + "\"");
+        DV3KEvent event = Impl::headerEvent(DV3KEvent::RxMessage, h);
+        event.message = message;
+        event.text = "   " + event.myCall + " TX message: \"" + message + "\"";
+        impl->post(std::move(event));
     });
 
     dextra::g_running = 1;
+    s.lastReceive = 0;
     if (!client->open(host, module)) return "Failed to open network socket to " + host;
     if (!client->link()) return "Reflector did not accept the connection (NAK or timeout)";
 
@@ -286,20 +328,60 @@ void DV3KSession::writeCapture(const short *samples, int count) {
     size_t largest = m_impl->largestBatch.load();
     while (n > largest && !m_impl->largestBatch.compare_exchange_weak(largest, n)) {
     }
+    int peak = 0;
+    for (size_t i = 0; i < n; i++) peak = std::max(peak, std::abs(int(samples[i])));
+    m_impl->micPeak = peak;
     m_impl->capture.push(samples, n);
 }
+
+double DV3KSession::micPeakDb() const { return toDb(m_impl->micPeak.load()); }
 
 void DV3KSession::setPtt(bool on) { m_impl->ptt = on; }
 
 bool DV3KSession::ptt() const { return m_impl->ptt.load(); }
 
-std::string DV3KSession::nextEvent() {
+DV3KEvent DV3KSession::nextEvent() {
     Impl &s = *m_impl;
     std::lock_guard<std::mutex> lock(s.eventMutex);
     if (s.events.empty()) return {};
-    std::string line = std::move(s.events.front());
+    DV3KEvent event = std::move(s.events.front());
     s.events.pop_front();
-    return line;
+    return event;
+}
+
+double DV3KSession::msSinceReceive() const {
+    int64_t last = m_impl->lastReceive.load();
+    if (last == 0) return -1;
+    auto elapsed = std::chrono::steady_clock::now().time_since_epoch() - std::chrono::steady_clock::duration(last);
+    return std::chrono::duration<double, std::milli>(elapsed).count();
+}
+
+std::string DV3KSession::fetchReflectors(const std::string &fallbackHosts, std::string &error) {
+    std::vector<xlx::ReflectorInfo> live, fallback;
+    error.clear();
+    if (!xlx::fetchReflectorList(live, error) && error.empty()) error = "Cannot fetch the XLX reflector list";
+    std::istringstream in(fallbackHosts);
+    xlx::loadStaticFallback(in, fallback);
+
+    // The live list wins: a fallback XRF entry only fills a number it lacks.
+    std::vector<xlx::ReflectorInfo> all = live;
+    auto number = [](const std::string &name) { return name.size() > 3 ? name.substr(3) : name; };
+    for (const auto &f : fallback) {
+        bool listed = std::any_of(live.begin(), live.end(), [&](const auto &l) { return number(l.name) == number(f.name); });
+        if (!listed) all.push_back(f);
+    }
+    std::sort(all.begin(), all.end(), [](const auto &a, const auto &b) { return a.name < b.name; });
+
+    auto clean = [](std::string field) {
+        std::replace(field.begin(), field.end(), '\t', ' ');
+        std::replace(field.begin(), field.end(), '\n', ' ');
+        return field;
+    };
+    std::string out;
+    for (const auto &r : all) {
+        out += clean(r.name) + '\t' + clean(r.host) + '\t' + clean(r.country) + '\t' + clean(r.comment) + '\n';
+    }
+    return out;
 }
 
 double DV3KSession::decodeRoundTripMs() const {

@@ -14,6 +14,19 @@
 #include <memory>
 #include <string>
 
+// What nextEvent() hands the front end. text is always a ready-made log
+// line; the rest is filled in for the kinds that carry it.
+struct DV3KEvent {
+    enum Kind { None = 0, Log, RxHeader, RxMessage, TxStart, TxEnd };
+    int kind = None;
+    std::string text;
+    // RxHeader and RxMessage: the transmission's header fields, trimmed.
+    std::string myCall, myCall2, urCall, rpt1, rpt2;
+    std::string message; // RxMessage: the station's TX message
+    double seconds = 0;  // TxEnd: how long we transmitted
+    double peakDb = -120; // TxEnd: the loudest sample sent, dBFS
+};
+
 class DV3KSession {
 public:
     DV3KSession();
@@ -52,6 +65,10 @@ public:
     void setPtt(bool on);
     bool ptt() const;
 
+    // Peak of the latest batch of mic audio, dBFS (-120 for silence),
+    // whether or not PTT is on -- for a level meter.
+    double micPeakDb() const;
+
     // Records every decoded frame, as it arrives, to a WAV file (8 kHz,
     // 16-bit mono, the same recorder as the Linux app's Record button).
     // Overs follow each other without the silence between them. Returns an
@@ -59,8 +76,22 @@ public:
     std::string startRecording(const std::string &path);
     void stopRecording();
 
-    // Next line for the log (received headers, link state), or "" if none.
-    std::string nextEvent();
+    // Next event (received headers and messages, transmissions, link
+    // state); kind None when there's nothing new.
+    DV3KEvent nextEvent();
+
+    // Milliseconds since the last received voice frame was decoded, or -1
+    // if nothing has been received since connecting. A front end treats a
+    // transmission as over once this passes a few hundred ms.
+    double msSinceReceive() const;
+
+    // The XLX/XRF reflector directory: the live list from xlxapi.rlx.lu
+    // plus fallbackHosts (DExtra_Hosts.txt's contents) for XRF reflectors
+    // it doesn't list. One reflector per line: name, host, country,
+    // comment, separated by tabs, sorted by name. Blocks on the network
+    // (up to a few seconds); on failure, error is set and the result holds
+    // only the fallback entries.
+    static std::string fetchReflectors(const std::string &fallbackHosts, std::string &error);
 
     // The ThumbDV's recent round trips in milliseconds (0 when idle).
     double decodeRoundTripMs() const;

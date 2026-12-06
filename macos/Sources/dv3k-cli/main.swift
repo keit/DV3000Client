@@ -8,29 +8,9 @@
 //   e.g. dv3k-cli --output "Multi-Output Device" --input "Scarlett 2i2 4th Gen" \
 //            /dev/cu.usbserial-D30G0J77 xlx.example.org C N0CALL B
 
-import AVFoundation
+import DV3KAudio
 import DV3KCore
 import Foundation
-
-// Holds the C++ session for every thread that uses it: readAudio() on Core
-// Audio's render thread, writeCapture() on the input IOProc's, setPtt() on the
-// keyboard thread -- DV3KSession makes those safe with lock-free rings and
-// an atomic -- and everything else on the main thread.
-final class Listener: @unchecked Sendable {
-    var session = DV3KSession()
-}
-
-// Built outside the main actor: Core Audio calls the render block on its
-// own real-time thread, so it must not inherit main.swift's @MainActor
-// isolation.
-nonisolated func makeSourceNode(for listener: Listener, format: AVAudioFormat) -> AVAudioSourceNode {
-    AVAudioSourceNode(format: format) { _, _, frameCount, bufferList -> OSStatus in
-        let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
-        let samples = buffers[0].mData!.assumingMemoryBound(to: Float.self)
-        _ = listener.session.readAudio(samples, Int32(frameCount))
-        return noErr
-    }
-}
 
 func log(_ line: String) {
     let stamp = Date().formatted(date: .omitted, time: .standard)
@@ -111,52 +91,20 @@ let myModule = CChar((positional.count > 4 ? positional[4] : "B").uppercased().u
 let outputDevice = outputName.map { findDevice($0, .output) }
 let inputDevice = inputName.map { findDevice($0, .input) }
 
-let listener = Listener()
+let listener = SessionBox()
 
 var error = String(listener.session.openThumbDV(std.string(device)))
 if !error.isEmpty { log(error); exit(1) }
 
-// Playback: Core Audio pulls 8 kHz mono float samples straight from the
-// session's ring buffer; the engine resamples to the device's rate.
-let playbackEngine = AVAudioEngine()
-if let outputDevice {
-    guard let unit = playbackEngine.outputNode.audioUnit, AudioDevices.use(outputDevice, on: unit) else {
-        log("Cannot switch audio output to \(outputDevice.name)")
-        exit(1)
-    }
-}
-let playbackFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 8000, channels: 1, interleaved: false)!
-let source = makeSourceNode(for: listener, format: playbackFormat)
-playbackEngine.attach(source)
-playbackEngine.connect(source, to: playbackEngine.mainMixerNode, format: playbackFormat)
+let audio = SessionAudio(box: listener)
 do {
-    try playbackEngine.start()
+    log("Playing through " + (try audio.startPlayback(device: outputDevice)))
+    if !listenOnly {
+        log("Transmitting from " + (try audio.startCapture(device: inputDevice, channel: inputChannel)))
+    }
 } catch {
-    log("Cannot start audio output: \(error)")
+    log("\(error)")
     exit(1)
-}
-log("Playing through " + (outputDevice?.name ?? AudioDevices.defaultName(.output) ?? "the default output"))
-
-// Capture reads the input device directly (see DeviceCapture), so input and
-// output can be different devices.
-var capture: DeviceCapture?
-if !listenOnly {
-    guard let device = inputDevice ?? AudioDevices.defaultDevice(.input) else {
-        log("No audio input device")
-        exit(1)
-    }
-    guard let started = DeviceCapture(device: device, channel: inputChannel - 1, listener: listener) else {
-        let format = AudioDevices.format(of: device, .input)
-        log("Cannot capture channel \(inputChannel) of \(device.name) (\(format?.channels ?? 0) channels)")
-        exit(1)
-    }
-    let status = started.start()
-    if status != noErr {
-        log("Cannot start audio input (\(status)) -- check Microphone access for this terminal app in System Settings > Privacy & Security")
-        exit(1)
-    }
-    capture = started
-    log("Transmitting from \(device.name), channel \(inputChannel) of \(started.format.channels) at \(Int(started.format.sampleRate)) Hz")
 }
 
 if let recordPath {
@@ -172,8 +120,7 @@ if !error.isEmpty { log(error); listener.session.stop(); exit(1) }
 @MainActor func shutdown() -> Never {
     log("Unlinking")
     listener.session.setPtt(false)
-    capture?.stop()
-    playbackEngine.stop()
+    audio.stop()
     listener.session.stop() // ends a transmission in progress first
     exit(0)
 }
@@ -199,9 +146,9 @@ let timer = DispatchSource.makeTimerSource(queue: .main)
 timer.schedule(deadline: .now(), repeating: .milliseconds(100))
 timer.setEventHandler {
     while true {
-        let line = String(listener.session.nextEvent())
-        if line.isEmpty { break }
-        log(line)
+        let event = listener.session.nextEvent()
+        if event.kind == 0 { break }
+        log(String(event.text))
     }
     let decode = listener.session.decodeRoundTripMs(), encode = listener.session.encodeRoundTripMs()
     if decode > 0 || encode > 0, Date().timeIntervalSince(lastTimingLog) >= 10 {

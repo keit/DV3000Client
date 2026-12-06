@@ -3,13 +3,13 @@ import CoreAudio
 
 // Core Audio devices, so a session can play and record somewhere other than
 // the system defaults (e.g. a Multi-Output Device that also feeds BlackHole).
-struct AudioDevice {
-    let id: AudioDeviceID
-    let name: String
+public struct AudioDevice: Hashable, Sendable {
+    public let id: AudioDeviceID
+    public let name: String
 }
 
-enum AudioDevices {
-    enum Direction {
+public enum AudioDevices {
+    public enum Direction: Sendable {
         case input, output
 
         var scope: AudioObjectPropertyScope {
@@ -20,7 +20,7 @@ enum AudioDevices {
         }
     }
 
-    static func devices(_ direction: Direction) -> [AudioDevice] {
+    public static func devices(_ direction: Direction) -> [AudioDevice] {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -39,7 +39,7 @@ enum AudioDevices {
         }
     }
 
-    static func defaultName(_ direction: Direction) -> String? {
+    public static func defaultName(_ direction: Direction) -> String? {
         var address = AudioObjectPropertyAddress(
             mSelector: direction.defaultSelector,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -54,21 +54,21 @@ enum AudioDevices {
 
     // Points an AVAudioEngine input or output node's audio unit at device.
     // Call before the engine starts.
-    static func use(_ device: AudioDevice, on unit: AudioUnit) -> Bool {
+    public static func use(_ device: AudioDevice, on unit: AudioUnit) -> Bool {
         var id = device.id
         return AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
                                     &id, UInt32(MemoryLayout<AudioDeviceID>.size)) == noErr
     }
 
-    struct Format {
-        let sampleRate: Double
-        let channels: Int
+    public struct Format: Sendable {
+        public let sampleRate: Double
+        public let channels: Int
     }
 
     // The device's own format: every channel it has, at its current rate.
     // Not an AVAudioFormat, which can't describe more than 2 channels
     // without a channel layout (the Scarlett 2i2 has 4 inputs).
-    static func format(of device: AudioDevice, _ direction: Direction) -> Format? {
+    public static func format(of device: AudioDevice, _ direction: Direction) -> Format? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyNominalSampleRate,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -82,7 +82,7 @@ enum AudioDevices {
         return Format(sampleRate: rate, channels: count)
     }
 
-    static func defaultDevice(_ direction: Direction) -> AudioDevice? {
+    public static func defaultDevice(_ direction: Direction) -> AudioDevice? {
         guard let name = defaultName(direction) else { return nil }
         return devices(direction).first { $0.name == name }
     }

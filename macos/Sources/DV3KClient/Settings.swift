@@ -23,6 +23,7 @@ final class AppSettings {
     var module: String { didSet { save("module", module) } }
 
     init() {
+        Self.migrateFromBareExecutable()
         let d = UserDefaults.standard
         callsign = d.string(forKey: "callsign") ?? ""
         moduleSuffix = d.string(forKey: "moduleSuffix") ?? "B"
@@ -33,6 +34,23 @@ final class AppSettings {
         outputDevice = d.string(forKey: "outputDevice") ?? ""
         reflector = d.string(forKey: "reflector") ?? ""
         module = d.string(forKey: "module") ?? "A"
+    }
+
+    // Run as a bare executable (.build/debug/DV3KClient), the app has no
+    // bundle identifier and keeps its settings under "DV3KClient"; as
+    // DV3K Client.app they live under its identifier. The first time the
+    // app finds none of its own, it takes those over.
+    private static let keys = ["callsign", "moduleSuffix", "txMessage", "thumbdv", "inputDevice", "inputChannel",
+                               "outputDevice", "reflector", "module"]
+
+    private static func migrateFromBareExecutable() {
+        let d = UserDefaults.standard
+        guard Bundle.main.bundleIdentifier != nil, d.object(forKey: "callsign") == nil,
+              let old = UserDefaults(suiteName: "DV3KClient"), old.object(forKey: "callsign") != nil
+        else { return }
+        for key in keys {
+            if let value = old.object(forKey: key) { d.set(value, forKey: key) }
+        }
     }
 
     private func save(_ key: String, _ value: Any) {

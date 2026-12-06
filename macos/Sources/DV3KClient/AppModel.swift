@@ -93,7 +93,11 @@ final class AppModel {
             reflectors = Self.parse(cached)
             reflectorStatus = "\(reflectors.count) reflectors (cached), refreshing…"
         }
-        let hostsURL = Bundle.module.url(forResource: "DExtra_Hosts", withExtension: "txt")
+        // Inside DV3K Client.app it's in Contents/Resources (build-app.sh
+        // puts it there; SwiftPM's Bundle.module can't find its bundle in an
+        // app). Run straight from .build, it's in SwiftPM's resource bundle.
+        let hostsURL = Bundle.main.url(forResource: "DExtra_Hosts", withExtension: "txt")
+            ?? Bundle.module.url(forResource: "DExtra_Hosts", withExtension: "txt")
         let hosts = hostsURL.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
         Task {
             let (tsv, error) = await Task.detached {

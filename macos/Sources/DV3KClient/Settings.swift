@@ -22,6 +22,15 @@ final class AppSettings {
     var reflector: String { didSet { save("reflector", reflector) } }
     var module: String { didSet { save("module", module) } }
 
+    // Volume sliders, 0..100 with 50 = unity, and Speaker's Auto level box,
+    // as on Linux; applied live.
+    var micVolume: Int { didSet { save("micVolume", micVolume) } }
+    var speakerVolume: Int { didSet { save("speakerVolume", speakerVolume) } }
+    var autoLevel: Bool { didSet { save("autoLevel", autoLevel) } }
+
+    // Reflector+module pairs, e.g. "XLX098 G", in the order added.
+    var favourites: [String] { didSet { save("favourites", favourites) } }
+
     init() {
         Self.migrateFromBareExecutable()
         let d = UserDefaults.standard
@@ -34,6 +43,10 @@ final class AppSettings {
         outputDevice = d.string(forKey: "outputDevice") ?? ""
         reflector = d.string(forKey: "reflector") ?? ""
         module = d.string(forKey: "module") ?? "A"
+        micVolume = d.object(forKey: "micVolume") as? Int ?? 50
+        speakerVolume = d.object(forKey: "speakerVolume") as? Int ?? 50
+        autoLevel = d.object(forKey: "autoLevel") as? Bool ?? true
+        favourites = d.stringArray(forKey: "favourites") ?? []
     }
 
     // Run as a bare executable (.build/debug/DV3KClient), the app has no

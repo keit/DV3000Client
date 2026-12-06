@@ -24,7 +24,18 @@ struct ReflectorList: View {
     private var matches: [Reflector] {
         let query = search.trimmingCharacters(in: .whitespaces)
         guard !query.isEmpty else { return model.reflectors }
-        // "307" finds XLX307, as the Linux picker does.
+        // A reflector name or number ("XLX09", "098", "XRF7") matches names
+        // by prefix -- digits alone match the number, so "307" finds XLX307
+        // as in the Linux picker -- and not the comments, which often
+        // mention other reflectors ("Backup, use XLX097").
+        if query.contains(where: \.isNumber), query.allSatisfy({ $0.isLetter || $0.isNumber }) {
+            let upper = query.uppercased()
+            let digitsOnly = upper.allSatisfy(\.isNumber)
+            return model.reflectors.filter {
+                let name = $0.name.uppercased()
+                return name.hasPrefix(upper) || (digitsOnly && name.drop(while: \.isLetter).hasPrefix(upper))
+            }
+        }
         return model.reflectors.filter {
             $0.name.localizedCaseInsensitiveContains(query) || $0.country.localizedCaseInsensitiveContains(query)
                 || $0.comment.localizedCaseInsensitiveContains(query)
@@ -33,22 +44,48 @@ struct ReflectorList: View {
 
     var body: some View {
         @Bindable var settings = model.settings
-        List(matches, selection: Binding(
+        // Favourite rows are tagged "fav:XLX098 G"; picking one loads its
+        // reflector and module, as choosing them by hand would.
+        List(selection: Binding<String?>(
             get: { settings.reflector.isEmpty ? nil : settings.reflector },
-            set: { settings.reflector = $0 ?? "" })) { reflector in
-            VStack(alignment: .leading, spacing: 2) {
-                HStack {
-                    Text(reflector.name).font(.body.monospaced().weight(.medium))
-                    Spacer()
-                    Text(reflector.country).foregroundStyle(.secondary).lineLimit(1)
+            set: { tag in
+                // Linked: the list still scrolls, but the pick stays put.
+                guard let tag, model.linkState == .idle else { return }
+                if tag.hasPrefix("fav:") {
+                    model.selectFavourite(String(tag.dropFirst(4)))
+                } else {
+                    settings.reflector = tag
                 }
-                if !reflector.comment.isEmpty {
-                    Text(reflector.comment).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            })) {
+            if !settings.favourites.isEmpty && search.isEmpty {
+                Section("Favourites") {
+                    ForEach(settings.favourites, id: \.self) { key in
+                        Label(key, systemImage: "star.fill")
+                            .font(.body.monospaced().weight(.medium))
+                            .tag("fav:" + key)
+                            .contextMenu {
+                                Button("Remove from Favourites") { model.removeFavourite(key) }
+                            }
+                    }
+                    .onDelete { settings.favourites.remove(atOffsets: $0) }
                 }
             }
-            .tag(reflector.name)
+            Section(settings.favourites.isEmpty || !search.isEmpty ? "" : "Reflectors") {
+                ForEach(matches) { reflector in
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            Text(reflector.name).font(.body.monospaced().weight(.medium))
+                            Spacer()
+                            Text(reflector.country).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        if !reflector.comment.isEmpty {
+                            Text(reflector.comment).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                    .tag(reflector.name)
+                }
+            }
         }
-        .disabled(model.linkState != .idle)
         .safeAreaInset(edge: .bottom) {
             Text(model.reflectorStatus)
                 .font(.caption).foregroundStyle(.secondary)
@@ -74,6 +111,15 @@ struct SessionView: View {
                 }
                 .frame(width: 110)
                 .disabled(model.linkState != .idle)
+                Button {
+                    model.toggleFavourite()
+                } label: {
+                    Image(systemName: model.currentIsFavourite ? "star.fill" : "star")
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(model.currentIsFavourite ? .yellow : .secondary)
+                .disabled(settings.reflector.isEmpty)
+                .help(model.currentIsFavourite ? "Remove from Favourites" : "Add to Favourites")
                 Spacer()
                 connectButton
             }
@@ -81,13 +127,35 @@ struct SessionView: View {
             Text(model.status)
                 .foregroundStyle(model.linkState == .connected ? .primary : .secondary)
 
+            if model.thumbdvSlow {
+                Label(String(format: "The ThumbDV is answering slowly (%.0f ms) -- audio will break up. Check its USB connection, or the network to an AMBEServer.",
+                             max(model.encodeMs, model.decodeMs)),
+                      systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+            }
+
             NowView()
 
             pttButton
-            HStack(spacing: 16) {
-                MicMeter(db: model.micDb)
-                recordButton
+            HStack(alignment: .top, spacing: 12) {
+                GroupBox("Microphone") {
+                    LevelControl(volume: $settings.micVolume, db: model.micDb)
+                }
+                GroupBox("Speaker") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        LevelControl(volume: $settings.speakerVolume, db: model.speakerDb)
+                        HStack {
+                            Toggle("Auto level", isOn: $settings.autoLevel)
+                                .help("Brings quiet and loud stations to a similar level")
+                            Spacer()
+                            recordButton
+                        }
+                    }
+                }
             }
+            .onChange(of: settings.micVolume) { model.applyLevels() }
+            .onChange(of: settings.speakerVolume) { model.applyLevels() }
+            .onChange(of: settings.autoLevel) { model.applyLevels() }
 
             Text("Last Heard").font(.headline)
             LastHeardTable()
@@ -222,17 +290,42 @@ struct LogView: View {
     }
 }
 
-// Mic level, -60..0 dBFS: green, yellow from -12, red from -3. Speech
-// should peak around -12 to -6; a bar that barely moves means the wrong
-// input channel or no gain on the interface.
-struct MicMeter: View {
+// A Volume slider over a level meter, as in the Linux app's Microphone and
+// Speaker boxes.
+struct LevelControl: View {
+    @Binding var volume: Int
+    let db: Double
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Volume").font(.caption).foregroundStyle(.secondary)
+                Slider(value: Binding(get: { Double(volume) }, set: { volume = Int($0.rounded()) }), in: 0 ... 100)
+                Text(gainText).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .frame(width: 48, alignment: .trailing)
+            }
+            .help("50 is unchanged, 100 is +12 dB, 0 mutes")
+            LevelMeter(db: db)
+        }
+    }
+
+    // The Linux curve (audio_gain.h): -30..0 dB below the middle, 0..+12 above.
+    private var gainText: String {
+        if volume <= 0 { return "mute" }
+        let gain = volume <= 50 ? Double(volume - 50) * 0.6 : Double(volume - 50) * 0.24
+        return String(format: "%+.0f dB", gain)
+    }
+}
+
+// Peak level, -48..0 dBFS like the Linux meters: green, yellow from -12,
+// red from -3. Speech should peak around -12 to -6.
+struct LevelMeter: View {
     let db: Double
 
     var body: some View {
         HStack(spacing: 8) {
-            Text("Mic").font(.caption).foregroundStyle(.secondary)
             GeometryReader { geo in
-                let fraction = min(1, max(0, (db + 60) / 60))
+                let fraction = min(1, max(0, (db + 48) / 48))
                 ZStack(alignment: .leading) {
                     Capsule().fill(.quaternary)
                     Capsule().fill(color).frame(width: geo.size.width * fraction)
@@ -241,7 +334,7 @@ struct MicMeter: View {
             .frame(height: 6)
             Text(db <= -120 ? "–" : String(format: "%.0f dB", db))
                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                .frame(width: 44, alignment: .trailing)
+                .frame(width: 48, alignment: .trailing)
         }
     }
 

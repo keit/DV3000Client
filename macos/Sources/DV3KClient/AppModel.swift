@@ -55,8 +55,14 @@ final class AppModel {
     private(set) var log: [String] = []
     private(set) var encodeMs = 0.0
     private(set) var decodeMs = 0.0
-    // Mic level for the meter, dBFS: rises at once, falls ~20 dB a second.
+    // Levels for the meters, dBFS: rise at once, fall ~20 dB a second.
     private(set) var micDb = -120.0
+    private(set) var speakerDb = -120.0
+    // The ThumbDV's replies are coming too slowly for real-time audio (the
+    // Linux app's warning: over 100 ms for 2 s; cleared under 70 ms for 2 s).
+    private(set) var thumbdvSlow = false
+    @ObservationIgnored private var slowPolls = 0
+    @ObservationIgnored private var fastPolls = 0
     // The file Record is writing, nil when not recording.
     private(set) var recordingURL: URL?
 
@@ -148,6 +154,10 @@ final class AppModel {
         status = "Connecting to \(target.name) \(module)…"
         let box = SessionBox()
         self.box = box
+        applyLevels()
+        thumbdvSlow = false
+        slowPolls = 0
+        fastPolls = 0
 
         Task {
             // Opening the ThumbDV and linking block for up to several seconds.
@@ -206,6 +216,7 @@ final class AppModel {
             receivingID = nil
             transmitting = false
             micDb = -120
+            speakerDb = -120
             linkState = .idle
             status = finalStatus ?? "Not connected"
         }
@@ -287,8 +298,67 @@ final class AppModel {
             if since < 0 || since > Self.receiveGapMs { receivingID = nil }
         }
         micDb = max(box.session.micPeakDb(), micDb - 1)
+        speakerDb = receivingID == nil ? max(-120, speakerDb - 1) : max(box.session.speakerPeakDb(), speakerDb - 1)
         encodeMs = box.session.encodeRoundTripMs()
         decodeMs = box.session.decodeRoundTripMs()
+        checkThumbdvTiming()
+    }
+
+    // 0 means no audio went that way lately, which counts as neither, so
+    // the warning doesn't flicker between overs.
+    private func checkThumbdvTiming() {
+        guard encodeMs > 0 || decodeMs > 0 else { return }
+        let slow = encodeMs > 100 || decodeMs > 100
+        let fast = encodeMs < 70 && decodeMs < 70
+        if thumbdvSlow {
+            fastPolls = fast ? fastPolls + 1 : 0
+        } else {
+            slowPolls = slow ? slowPolls + 1 : 0
+        }
+        guard (thumbdvSlow ? fastPolls : slowPolls) >= 40 else { return }
+        slowPolls = 0
+        fastPolls = 0
+        thumbdvSlow.toggle()
+        let figures = String(format: "%.1f ms encode / %.1f ms decode", encodeMs, decodeMs)
+        append(thumbdvSlow ? "ThumbDV replies averaging \(figures) -- not keeping up with real-time audio"
+                           : "ThumbDV replies back to \(figures)")
+    }
+
+    // MARK: Levels
+
+    // Pushes the sliders and Auto level box to the session.
+    func applyLevels() {
+        box?.session.setVolumes(Int32(settings.micVolume), Int32(settings.speakerVolume))
+        box?.session.setAutoLevel(settings.autoLevel)
+    }
+
+    // MARK: Favourites
+
+    static func favouriteKey(_ reflector: String, _ module: String) -> String { "\(reflector) \(module)" }
+
+    var currentIsFavourite: Bool {
+        settings.favourites.contains(Self.favouriteKey(settings.reflector, settings.module))
+    }
+
+    func toggleFavourite() {
+        guard !settings.reflector.isEmpty else { return }
+        let key = Self.favouriteKey(settings.reflector, settings.module)
+        if let index = settings.favourites.firstIndex(of: key) {
+            settings.favourites.remove(at: index)
+        } else {
+            settings.favourites.append(key)
+        }
+    }
+
+    func removeFavourite(_ key: String) { settings.favourites.removeAll { $0 == key } }
+
+    // Picks a favourite's reflector and module, as if chosen by hand.
+    func selectFavourite(_ key: String) {
+        guard linkState == .idle else { return }
+        let parts = key.split(separator: " ")
+        guard parts.count == 2 else { return }
+        settings.reflector = String(parts[0])
+        settings.module = String(parts[1])
     }
 
     private func drainEvents() {

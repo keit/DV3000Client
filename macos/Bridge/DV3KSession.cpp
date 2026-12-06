@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <chrono>
 #include <algorithm>
 #include <deque>
@@ -11,6 +12,8 @@
 #include <thread>
 #include <vector>
 
+#include "audio_gain.h"
+#include "auto_level.h"
 #include "dextra_client.h"
 #include "dvcontroller.h"
 #include "vocoder_pipeline.h"
@@ -73,6 +76,8 @@ std::string trimmed(const std::string &s) {
 
 struct DV3KSession::Impl {
     SpscRing<float> playback{2 * kSampleRate}; // vocoder reply thread -> render thread
+    // steady_clock ticks of the last decoded frame, 0 before the first.
+    std::atomic<int64_t> lastReceive{0};
     bool playing = false;                      // render thread only
 
     // Mic samples, Core Audio's input tap -> the transmit thread. Core
@@ -87,6 +92,37 @@ struct DV3KSession::Impl {
     // would leave it without a frame to send at its next 20 ms tick.
     std::atomic<size_t> largestBatch{kFrame};
     std::atomic<int> micPeak{0}; // latest batch's, 0..32767
+    std::atomic<int> speakerPeak{0};
+    std::atomic<float> micGain{1.0f}, speakerGain{1.0f};
+
+    // Received audio, on the vocoder's reply thread: Auto level, then the
+    // recorder, then the speaker volume -- the Linux playback thread's
+    // order, so a recording doesn't depend on the volume slider.
+    audio::AutoLevel autoLevel;
+    std::chrono::steady_clock::time_point lastFrame{};
+
+    void receive(const short *decoded) {
+        short pcm[kFrame];
+        std::memcpy(pcm, decoded, sizeof(pcm));
+        auto now = std::chrono::steady_clock::now();
+        if (now - lastFrame >= std::chrono::milliseconds(500)) autoLevel.reset(); // a new over
+        lastFrame = now;
+        lastReceive = now.time_since_epoch().count();
+
+        autoLevel.process(pcm, kFrame);
+        recorder.write(pcm, kFrame);
+
+        float gain = speakerGain.load();
+        float samples[kFrame];
+        int peak = 0;
+        for (size_t i = 0; i < kFrame; i++) {
+            float v = std::clamp(pcm[i] * gain, -32768.0f, 32767.0f);
+            peak = std::max(peak, int(std::fabs(v)));
+            samples[i] = v / 32768.0f;
+        }
+        speakerPeak = peak;
+        playback.push(samples, kFrame);
+    }
 
     audio::WavRecorder recorder; // written on the vocoder's reply thread
     std::string txMessage;
@@ -94,8 +130,6 @@ struct DV3KSession::Impl {
     std::mutex eventMutex;
     std::deque<DV3KEvent> events;
 
-    // steady_clock ticks of the last decoded frame, 0 before the first.
-    std::atomic<int64_t> lastReceive{0};
 
     // Declared in construction order; stop() tears them down in reverse.
     std::unique_ptr<SerialDV::DVController> dv;
@@ -266,13 +300,7 @@ std::string DV3KSession::connectDExtra(const std::string &host, char module, con
     Impl *impl = m_impl.get(); // outlives the client, which stop() destroys first
     auto client = std::make_unique<dextra::DextraClient>(
         s.dv.get(),
-        [impl](const short *pcm) {
-            float samples[kFrame];
-            for (size_t i = 0; i < kFrame; i++) samples[i] = pcm[i] / 32768.0f;
-            impl->playback.push(samples, kFrame);
-            impl->recorder.write(pcm, kFrame);
-            impl->lastReceive = std::chrono::steady_clock::now().time_since_epoch().count();
-        },
+        [impl](const short *pcm) { impl->receive(pcm); },
         nullptr);
     client->setVocoder(s.vocoder.get());
     client->setIdentity(callsign, myModule);
@@ -328,11 +356,29 @@ void DV3KSession::writeCapture(const short *samples, int count) {
     size_t largest = m_impl->largestBatch.load();
     while (n > largest && !m_impl->largestBatch.compare_exchange_weak(largest, n)) {
     }
+    // The mic volume, applied in chunks (a batch can be any size).
+    float gain = m_impl->micGain.load();
     int peak = 0;
-    for (size_t i = 0; i < n; i++) peak = std::max(peak, std::abs(int(samples[i])));
+    short scaled[512];
+    for (size_t done = 0; done < n;) {
+        size_t chunk = std::min(n - done, sizeof(scaled) / sizeof(scaled[0]));
+        std::memcpy(scaled, samples + done, chunk * sizeof(short));
+        applyGain(scaled, chunk, gain);
+        for (size_t i = 0; i < chunk; i++) peak = std::max(peak, std::abs(int(scaled[i])));
+        m_impl->capture.push(scaled, chunk);
+        done += chunk;
+    }
     m_impl->micPeak = peak;
-    m_impl->capture.push(samples, n);
 }
+
+double DV3KSession::speakerPeakDb() const { return toDb(m_impl->speakerPeak.load()); }
+
+void DV3KSession::setVolumes(int mic, int speaker) {
+    m_impl->micGain = sliderToGain(mic);
+    m_impl->speakerGain = sliderToGain(speaker);
+}
+
+void DV3KSession::setAutoLevel(bool on) { m_impl->autoLevel.setEnabled(on); }
 
 double DV3KSession::micPeakDb() const { return toDb(m_impl->micPeak.load()); }
 

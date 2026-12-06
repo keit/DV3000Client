@@ -65,9 +65,20 @@ public:
     void setPtt(bool on);
     bool ptt() const;
 
-    // Peak of the latest batch of mic audio, dBFS (-120 for silence),
-    // whether or not PTT is on -- for a level meter.
+    // Peak of the latest batch of mic audio, after the mic volume, dBFS
+    // (-120 for silence), whether or not PTT is on -- for a level meter.
     double micPeakDb() const;
+    // Same for the latest received frame, after Auto level and the speaker
+    // volume.
+    double speakerPeakDb() const;
+
+    // Volume sliders, 0..100: 50 is unity, 100 is +12 dB, 0 mutes (the
+    // Linux app's curve, audio_gain.h). Any time, from the main thread.
+    void setVolumes(int mic, int speaker);
+
+    // Auto level for received audio (auto_level.h): brings each station
+    // towards a common speech level. On by default.
+    void setAutoLevel(bool on);
 
     // Records every decoded frame, as it arrives, to a WAV file (8 kHz,
     // 16-bit mono, the same recorder as the Linux app's Record button).

@@ -26,6 +26,7 @@ let package = Package(
                 "src/vocoder_pipeline.cpp",
                 "src/dextra_client.cpp",
                 "src/wav_recorder.cpp",
+                "src/auto_level.cpp",
                 "src/xlx_directory.cpp",
                 "src/http_get.cpp",
                 "macos/Bridge/DV3KSession.cpp",

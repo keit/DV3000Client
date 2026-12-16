@@ -13,7 +13,7 @@ around a real **ThumbDV** (AMBE3000) USB dongle:
 
 There is no software vocoder here. All AMBE encode/decode is done by the
 ThumbDV hardware over serial (through the vendored `serialDV` library), so
-you need the dongle to transmit or hear anything.
+you need the dongle to transmit or hear anything. Also, [xombe-stick](https://github.com/x0rro/xombe-stick) has been tested by JF2ANH and is working.
 
 The main program is a Qt6 GUI (`dv3kclient`) with a tab per protocol.
 The repo also builds a few command-line test tools (see below).
@@ -180,7 +180,7 @@ trigger these scans, each about every 5 minutes, and both need turning off. On
 Raspberry Pi OS only the second does (there's no geoclue), every 2-3 minutes,
 each scan taking it off the channel for about 3 seconds:
 
-1. *The location service (geoclue)*, which scans to work out where you are.
+1. _The location service (geoclue)_, which scans to work out where you are.
    Turn Location Services off (Settings > Privacy & Security > Location
    Services, or the command below). This is saved per user and survives
    reboots. The trade-off is that features that use your location stop
@@ -191,7 +191,7 @@ each scan taking it off the channel for about 3 seconds:
    gsettings set org.gnome.system.location enabled false
    ```
 
-2. *NetworkManager's roaming scan*, which looks for a better access point.
+2. _NetworkManager's roaming scan_, which looks for a better access point.
    It stops when the connection is locked to the access point it's using
    (its BSSID). The trade-off is that the machine no longer moves to another
    access point by itself. That's fine for one that stays put, even on a
@@ -199,7 +199,7 @@ each scan taking it off the channel for about 3 seconds:
    the lock (`802-11-wireless.bssid ""`) or it won't connect at all, then
    lock it to the new one. A laptop that moves around is better left
    unlocked. Replace `MyWiFi` with your connection's name (`nmcli connection
-   show`):
+show`):
 
    ```sh
    iw dev wlp1s0 link | head -1    # Ubuntu: "Connected to xx:xx:xx:xx:xx:xx"

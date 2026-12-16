@@ -13,7 +13,7 @@
 
 本クライアントにソフトウェア・ボコーダーは含まれていません。AMBEのエンコード/デコード
 はすべて ThumbDV ハードウェアがシリアル経由(同梱の `serialDV` ライブラリ経由)で行う
-ため、送信・受信のいずれにもドングルが必要です。
+ため、送信・受信のいずれにもドングルが必要です。または, [xombe-stick](https://github.com/x0rro/xombe-stick)もJF2ANHによってテストされ問題なく使えているとのことです。
 
 メインプログラムはプロトコルごとにタブを持つ Qt6 GUI(`dv3kclient`)です。このリポジ
 トリではほかにいくつかのコマンドラインテストツールもビルドされます(下記参照)。
@@ -89,8 +89,8 @@ git submodule update --init --recursive
 | -------------------- | ---------------------------------------------------------------------------- |
 | `dv3kclient`         | Qt GUI 本体(D-Star・DMR・YSF タブ)                                           |
 | `dextra_test`        | コマンドライン版 DExtra クライアント(ライブ音声モード対応)                   |
-| `dplus_test`         | コマンドライン版 DPlus クライアント(受信して全ストリームをログに記録)         |
-| `ysf_test`           | コマンドライン版 YSF クライアント(リフレクター一覧、受信、WAV の送信)          |
+| `dplus_test`         | コマンドライン版 DPlus クライアント(受信して全ストリームをログに記録)        |
+| `ysf_test`           | コマンドライン版 YSF クライアント(リフレクター一覧、受信、WAV の送信)        |
 | `dmr_test`           | Homebrew/MMDVM マスター(TGIF など)向けコマンドライン版 DMR クライアント      |
 | `odt_test`           | コマンドライン版 BrandMeister Open DMR Terminal クライアント(ライブ音声対応) |
 | `roundtrip_test`     | ThumbDV を通した PCM→AMBE→PCM のラウンドトリップテスト                       |
@@ -370,16 +370,16 @@ YSF リフレクターに、公開リフレクター一覧から選んで接続�
 
 `~/.config/DV3000Client/` 以下に格納されます:
 
-| ファイル                   | 内容                                                          |
-| -------------------------- | ------------------------------------------------------------- |
-| `settings.json`            | 設定内容(DMRホットスポットのパスワードを平文で含みます)       |
-| `dmr_favourites.json`      | BrandMeister のお気に入りリスト                               |
+| ファイル                   | 内容                                                             |
+| -------------------------- | ---------------------------------------------------------------- |
+| `settings.json`            | 設定内容(DMRホットスポットのパスワードを平文で含みます)          |
+| `dmr_favourites.json`      | BrandMeister のお気に入りリスト                                  |
 | `dstar_favourites.json`    | D-Star のお気に入り(リフレクター + モジュールまたは全モジュール) |
-| `dmr_favourites_tgif.json` | TGIF のお気に入りリスト                                       |
-| `ysf_favourites.json`      | YSF のお気に入り(リフレクター名)                             |
-| `ysf_dgids.json`           | YSF リフレクターごとに最後に使った DG-ID                      |
-| `dv3000client.log`         | ログファイル(**Help > Log File Location...** からも開けます)  |
-| `cache/`                   | リフレクター・トークグループ・DMR ID ディレクトリのキャッシュ |
+| `dmr_favourites_tgif.json` | TGIF のお気に入りリスト                                          |
+| `ysf_favourites.json`      | YSF のお気に入り(リフレクター名)                                 |
+| `ysf_dgids.json`           | YSF リフレクターごとに最後に使った DG-ID                         |
+| `dv3000client.log`         | ログファイル(**Help > Log File Location...** からも開けます)     |
+| `cache/`                   | リフレクター・トークグループ・DMR ID ディレクトリのキャッシュ    |
 
 **独自のリフレクター定義。** ディレクトリとは別のアドレスで XLX/XRF リフレクターに接続
 したい場合(自分のリフレクターに、そのネットワーク内からプライベートアドレスで接続する

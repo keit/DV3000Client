@@ -245,24 +245,25 @@ struct NowView: View {
     }
 }
 
+// The Linux app's columns: Time, Callsign, Reflector, Module, Message.
 struct LastHeardTable: View {
     @Environment(AppModel.self) private var model
 
+    private static let time: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
     var body: some View {
         Table(model.lastHeard) {
-            TableColumn("Time") { Text($0.start.formatted(date: .omitted, time: .standard)).monospacedDigit() }
-                .width(min: 70, ideal: 80)
+            TableColumn("Time") { Text(Self.time.string(from: $0.start)).monospacedDigit() }
+                .width(min: 60, ideal: 70)
             TableColumn("Callsign") { Text($0.callsign).font(.body.monospaced()) }
-                .width(min: 90, ideal: 110)
+            TableColumn("Reflector") { Text($0.reflector).font(.body.monospaced()) }
+            TableColumn("Module") { Text($0.module).font(.body.monospaced()) }
+                .width(min: 50, ideal: 55)
             TableColumn("Message") { Text($0.message) }
-            TableColumn("Via") { Text($0.rpt1).font(.body.monospaced()) }
-                .width(min: 80, ideal: 90)
-            TableColumn("Length") { entry in
-                Text(String(format: "%.1f s", entry.seconds)).monospacedDigit()
-            }
-            .width(min: 50, ideal: 60)
-            TableColumn("Reflector") { Text("\($0.reflector) \($0.module)").font(.body.monospaced()) }
-                .width(min: 80, ideal: 90)
         }
         .frame(minHeight: 140)
     }

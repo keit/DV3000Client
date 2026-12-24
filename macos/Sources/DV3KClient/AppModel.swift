@@ -75,6 +75,8 @@ final class AppModel {
     private static let maxLog = 500
     // A transmission is over once no frame has come in for this long.
     private static let receiveGapMs = 500.0
+    // A header whose audio never arrives stops being "now" after this.
+    private static let noAudioTimeout = 3.0
 
     init() {
         loadReflectors()
@@ -291,11 +293,18 @@ final class AppModel {
         drainEvents()
         guard let box else { return }
         if let index = lastHeard.firstIndex(where: { $0.id == receivingID }) {
+            // The header comes before the over's first frame, so until that
+            // frame is decoded the last frame is the previous over's (or
+            // none): only frames after this row's header count.
+            let now = Date()
             let since = box.session.msSinceReceive()
-            if since >= 0 {
-                lastHeard[index].end = Date().addingTimeInterval(-since / 1000)
+            let lastFrame = since >= 0 ? now.addingTimeInterval(-since / 1000) : nil
+            if let lastFrame, lastFrame >= lastHeard[index].start {
+                lastHeard[index].end = lastFrame
+                if since > Self.receiveGapMs { receivingID = nil }
+            } else if now.timeIntervalSince(lastHeard[index].start) > Self.noAudioTimeout {
+                receivingID = nil // a header with no audio after it
             }
-            if since < 0 || since > Self.receiveGapMs { receivingID = nil }
         }
         micDb = max(box.session.micPeakDb(), micDb - 1)
         speakerDb = receivingID == nil ? max(-120, speakerDb - 1) : max(box.session.speakerPeakDb(), speakerDb - 1)

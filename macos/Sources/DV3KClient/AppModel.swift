@@ -211,7 +211,7 @@ final class AppModel {
 
     // "name\taddress" lines, as the Linux list shows them.
     private static func parseDPlus(_ tsv: String) -> [Reflector] {
-        tsv.split(separator: "\n").compactMap { line -> Reflector? in
+        tsv.split(whereSeparator: \.isNewline).compactMap { line -> Reflector? in
             let f = line.split(separator: "\t").map(String.init)
             guard f.count >= 2 else { return nil }
             return Reflector(name: f[0], host: f[1], country: "",
@@ -220,7 +220,7 @@ final class AppModel {
     }
 
     private static func parse(_ tsv: String) -> [Reflector] {
-        tsv.split(separator: "\n").compactMap { line in
+        tsv.split(whereSeparator: \.isNewline).compactMap { line in
             let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
             guard f.count >= 4, !f[0].isEmpty, !f[1].isEmpty else { return nil }
             return Reflector(name: f[0], host: f[1], country: f[2], comment: f[3])

@@ -202,11 +202,12 @@ final class DmrDirectory {
         }.sorted { ($0.country, $0.id) < ($1.country, $1.id) }
     }
 
-    // "id;callsign;" per line.
+    // "id;callsign;" per line, with CRLF endings: Swift treats "\r\n" as one
+    // Character, so splitting on "\n" alone never splits.
     nonisolated private static func parseDmrIds(_ body: Data) -> [Int: String] {
         var out: [Int: String] = [:]
         out.reserveCapacity(350_000)
-        for line in String(decoding: body, as: UTF8.self).split(separator: "\n") {
+        for line in String(decoding: body, as: UTF8.self).split(whereSeparator: \.isNewline) {
             let fields = line.split(separator: ";", maxSplits: 2, omittingEmptySubsequences: false)
             guard fields.count >= 2, let id = Int(fields[0]), !fields[1].isEmpty else { continue }
             out[id] = String(fields[1])

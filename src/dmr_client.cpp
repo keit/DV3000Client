@@ -348,12 +348,20 @@ void DmrClient::run() {
                 if (frameType == 2 && slotType == 1) {
                     uint32_t srcId = (static_cast<uint32_t>(buf[5]) << 16) | (static_cast<uint32_t>(buf[6]) << 8) | buf[7];
                     uint32_t dstId = (static_cast<uint32_t>(buf[8]) << 16) | (static_cast<uint32_t>(buf[9]) << 8) | buf[10];
-                    std::fprintf(stderr, "dmr_client: RX header %u -> %u\n", srcId, dstId);
-                    if (m_headerSink) {
-                        m_headerSink(srcId, dstId);
+                    uint32_t streamId = (static_cast<uint32_t>(buf[16]) << 24) | (static_cast<uint32_t>(buf[17]) << 16) |
+                                        (static_cast<uint32_t>(buf[18]) << 8) | buf[19];
+                    // A call's Voice LC Header is sent 3 times back to back
+                    // (as from an MMDVM hotspot): only the first of a stream
+                    // is a new call, or Last Heard gets 3 rows per call.
+                    if (!m_rxHaveStream || streamId != m_rxStreamId) {
+                        m_rxHaveStream = true;
+                        m_rxStreamId = streamId;
+                        std::fprintf(stderr, "dmr_client: RX header %u -> %u\n", srcId, dstId);
+                        if (m_headerSink) m_headerSink(srcId, dstId);
                     }
                 } else if (frameType == 2 && slotType == 2) {
-                    std::fprintf(stderr, "dmr_client: RX stream complete\n");
+                    if (m_rxHaveStream) std::fprintf(stderr, "dmr_client: RX stream complete\n");
+                    m_rxHaveStream = false;
                 } else {
                     std::fprintf(stderr, "dmr_client: DMRD frame ignored (not our slot/call type)\n");
                 }

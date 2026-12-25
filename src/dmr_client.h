@@ -162,6 +162,11 @@ private:
 
     std::function<void(const uint8_t *, const uint8_t *, const uint8_t *)> m_voiceRxSink;
     std::function<void(uint32_t, uint32_t)> m_headerSink;
+
+    // The incoming stream whose header has been passed on (network thread
+    // only), so its repeated headers aren't -- cleared by its terminator.
+    bool m_rxHaveStream = false;
+    uint32_t m_rxStreamId = 0;
 };
 
 } // namespace dmr

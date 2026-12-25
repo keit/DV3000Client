@@ -17,7 +17,7 @@
 // What nextEvent() hands the front end. text is always a ready-made log
 // line; the rest is filled in for the kinds that carry it.
 struct DV3KEvent {
-    enum Kind { None = 0, Log, RxHeader, RxMessage, TxStart, TxEnd };
+    enum Kind { None = 0, Log, RxHeader, RxMessage, TxStart, TxEnd, DmrHeader };
     int kind = None;
     std::string text;
     // RxHeader and RxMessage: the transmission's header fields, trimmed.
@@ -25,6 +25,9 @@ struct DV3KEvent {
     std::string message; // RxMessage: the station's TX message
     double seconds = 0;  // TxEnd: how long we transmitted
     double peakDb = -120; // TxEnd: the loudest sample sent, dBFS
+    // DmrHeader: a received DMR call's source DMR ID and destination
+    // (talkgroup, or our ID for a private call).
+    unsigned srcId = 0, dstId = 0;
 };
 
 class DV3KSession {
@@ -32,9 +35,10 @@ public:
     DV3KSession();
 
     // Opens the ThumbDV (a serial device such as /dev/cu.usbserial-XXXX, or
-    // host:port for an AMBEServer) and starts the vocoder at D-Star's rate.
-    // Returns an error message, or "" on success.
-    std::string openThumbDV(const std::string &device);
+    // host:port for an AMBEServer) and starts the vocoder at D-Star's rate,
+    // or DMR's AMBE+2 rate when dmr is true. Returns an error message, or ""
+    // on success.
+    std::string openThumbDV(const std::string &device, bool dmr);
 
     // The TX message sent in what we transmit (D-Star slow data, up to 20
     // characters). Set before connectDExtra().
@@ -48,6 +52,22 @@ public:
     // and transmitting whenever PTT is on.
     // host is a name or IP address (port 30001). Returns an error, or "".
     std::string connectDExtra(const std::string &host, char module, const std::string &callsign, char myModule);
+
+    // Logs in to a BrandMeister master over Open DMR Terminal (Rewind, the
+    // Linux app's BrandMeister path) and starts receiving whatever is
+    // subscribed, and transmitting to setTalkgroup()'s target whenever PTT
+    // is on. server is "host" or "host:port" (port 54006 by default);
+    // password is the Hotspot Security password. Returns an error, or "".
+    std::string connectBrandMeister(const std::string &server, unsigned dmrId, const std::string &password);
+
+    // BrandMeister subscriptions (additive: unsubscribe the old target to
+    // switch). From the main thread, while connected.
+    void subscribe(unsigned id, bool privateCall);
+    void unsubscribe(unsigned id, bool privateCall);
+
+    // Where the next DMR transmission goes: a talkgroup, or a DMR ID for a
+    // private call. Read once at each PTT press.
+    void setTalkgroup(unsigned id, bool privateCall);
 
     // Unlinks and closes everything. Safe to call more than once.
     void stop();
@@ -123,6 +143,12 @@ public:
     // Settings' Test button for an AMBEServer: opens host:port and closes it
     // again. Blocks for up to a few seconds. True if the ThumbDV answered.
     static bool testThumbDV(const std::string &target);
+
+    // A plain-HTTP GET on port 80 (the directories the Linux app reads:
+    // BrandMeister talkgroups and masters, the DMR ID list), through the
+    // core's own small client so App Transport Security doesn't block it.
+    // Blocks; on failure error is set and the result is empty.
+    static std::string httpGet(const std::string &host, const std::string &path, std::string &error);
 
 private:
     struct Impl;

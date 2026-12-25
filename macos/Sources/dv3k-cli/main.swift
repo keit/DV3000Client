@@ -93,7 +93,7 @@ let inputDevice = inputName.map { findDevice($0, .input) }
 
 let listener = SessionBox()
 
-var error = String(listener.session.openThumbDV(std.string(device)))
+var error = String(listener.session.openThumbDV(std.string(device), false))
 if !error.isEmpty { log(error); exit(1) }
 
 let audio = SessionAudio(box: listener)

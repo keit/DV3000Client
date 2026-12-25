@@ -45,9 +45,39 @@ struct GeneralSettings: View {
                         other stations' radios and on reflector and repeater dashboards.
                         """)
             }
+
+            // The Linux Settings' DMR box, BrandMeister page.
+            Section("DMR") {
+                TextField("DMR ID:", text: Binding(
+                    get: { settings.dmrId > 0 ? String(settings.dmrId) : "" },
+                    set: { settings.dmrId = Int(String($0.filter(\.isNumber).prefix(8))) ?? 0 }),
+                    prompt: Text("e.g. your radioid.net-registered ID"))
+                LabeledContent("DMR network:") { Text("BrandMeister") }
+                HStack {
+                    TextField("BrandMeister server:", text: $settings.bmServer,
+                              prompt: Text("pick a master, or type a hostname"))
+                    Menu {
+                        ForEach(model.dmr.masters, id: \.self) { master in
+                            Button(master.label) { settings.bmServer = master.host }
+                        }
+                    } label: {
+                        Text(masterLabel(settings.bmServer))
+                    }
+                    .fixedSize()
+                    .disabled(model.dmr.masters.isEmpty)
+                    .help("BrandMeister's masters, by country")
+                }
+                SecureField("Hotspot Security password:", text: $settings.bmPassword)
+                    .help("The \"Hotspot Security\" password you set in BrandMeister SelfCare -- not your account password.")
+            }
         }
         .formStyle(.grouped)
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    // "AU 5051" for a listed master's hostname, else "Masters".
+    private func masterLabel(_ host: String) -> String {
+        model.dmr.masters.first { $0.host == host }?.label ?? "Masters"
     }
 
     // The Linux fields' limits: max length, upper case, and plain ASCII for

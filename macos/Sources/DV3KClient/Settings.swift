@@ -51,6 +51,27 @@ final class AppSettings {
     // Reflector+module pairs, e.g. "XLX098 G", in the order added.
     var favourites: [String] { didSet { save("favourites", favourites) } }
 
+    // The mode switch: D-Star or DMR, picked again at launch.
+    enum Mode: String { case dstar, dmr }
+    var mode: Mode { didSet { save("mode", mode.rawValue) } }
+
+    // DMR, as the Linux Settings' DMR box: the DMR ID (0 = not set), the
+    // BrandMeister master ("5051.master.brandmeister.network", or
+    // host:port) and its Hotspot Security password.
+    var dmrId: Int { didSet { save("dmrId", dmrId) } }
+    var bmServer: String { didSet { save("bmServer", bmServer) } }
+    var bmPassword: String { didSet { save("bmPassword", bmPassword) } }
+    // The talkgroup box (a talkgroup, or a DMR ID when Private call is on).
+    var dmrTalkgroup: Int { didSet { save("dmrTalkgroup", dmrTalkgroup) } }
+    var dmrPrivateCall: Bool { didSet { save("dmrPrivateCall", dmrPrivateCall) } }
+    // BrandMeister favourites: the Linux dmr_favourites.json entries.
+    var dmrFavourites: [DmrFavourite] {
+        didSet { save("dmrFavourites", (try? JSONEncoder().encode(dmrFavourites)) ?? Data()) }
+    }
+
+    // BrandMeister can be connected once the DMR ID, server and password are in.
+    var brandMeisterConfigured: Bool { dmrId > 0 && !bmServer.isEmpty && !bmPassword.isEmpty }
+
     init() {
         Self.migrateFromBareExecutable()
         let d = UserDefaults.standard
@@ -77,6 +98,13 @@ final class AppSettings {
         speakerVolume = d.object(forKey: "speakerVolume") as? Int ?? 50
         autoLevel = d.object(forKey: "autoLevel") as? Bool ?? true
         favourites = d.stringArray(forKey: "favourites") ?? []
+        mode = Mode(rawValue: d.string(forKey: "mode") ?? "") ?? .dstar
+        dmrId = d.integer(forKey: "dmrId")
+        bmServer = d.string(forKey: "bmServer") ?? ""
+        bmPassword = d.string(forKey: "bmPassword") ?? ""
+        dmrTalkgroup = d.integer(forKey: "dmrTalkgroup")
+        dmrPrivateCall = d.bool(forKey: "dmrPrivateCall")
+        dmrFavourites = d.data(forKey: "dmrFavourites").flatMap { try? JSONDecoder().decode([DmrFavourite].self, from: $0) } ?? []
     }
 
     // Run as a bare executable (.build/debug/DV3KClient), the app has no
@@ -106,4 +134,16 @@ final class AppSettings {
         return names.filter { $0.hasPrefix("cu.usbserial") || $0.hasPrefix("cu.usbmodem") }
             .sorted().map { "/dev/" + $0 }
     }
+}
+
+// A DMR favourite, as in the Linux app's JSON: a talkgroup or (private) a
+// DMR ID; monitor ticks it for Scan (BrandMeister group talkgroups only).
+struct DmrFavourite: Codable, Hashable {
+    var id: Int
+    var `private`: Bool = false
+    var monitor: Bool = false
+
+    // Ticking for Scan is offered for group talkgroups, not private calls
+    // or 4000 (BrandMeister's "disconnect").
+    var canMonitor: Bool { !self.private && id != 4000 }
 }

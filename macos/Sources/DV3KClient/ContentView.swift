@@ -34,49 +34,13 @@ struct ControlsSidebar: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        @Bindable var settings = model.settings
-        let idle = model.linkState == .idle
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 14) {
-                // The mode switch. Only D-Star is on the Mac so far.
-                Picker("Mode", selection: Binding(get: { "D-STAR" }, set: { _ in })) {
-                    Text("D-STAR").tag("D-STAR")
-                    Text("DMR").tag("DMR")
-                    Text("YSF").tag("YSF")
+                ModeSwitch()
+                switch model.settings.mode {
+                case .dstar: DStarControls()
+                case .dmr: DmrControls()
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .help("DMR and YSF aren't in the Mac app yet")
-
-                Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
-                    GridRow {
-                        Text("Reflector:").gridColumnAlignment(.trailing)
-                        ReflectorPicker().disabled(!idle)
-                    }
-                    GridRow {
-                        Text("Module:")
-                        HStack(spacing: 6) {
-                            Picker("Target module:", selection: $settings.module) {
-                                Text("Select module...").tag("")
-                                Divider()
-                                ForEach(AppModel.modules, id: \.self) { Text($0).tag($0) }
-                            }
-                            .labelsHidden()
-                            .disabled(!idle)
-                            Button {
-                                model.toggleFavourite()
-                            } label: {
-                                Image(systemName: model.currentIsFavourite ? "star.fill" : "star")
-                            }
-                            .buttonStyle(.borderless)
-                            .foregroundStyle(model.currentIsFavourite ? .yellow : .secondary)
-                            .disabled(settings.reflector.isEmpty || settings.module.isEmpty)
-                            .help(model.currentIsFavourite ? "Remove from favourites" : "Add to favourites")
-                        }
-                    }
-                }
-
-                connectButton
             }
             .padding(14)
 
@@ -85,23 +49,53 @@ struct ControlsSidebar: View {
             Text("Favourites")
                 .font(.headline)
                 .padding(.horizontal, 14).padding(.top, 10)
-            FavouritesList()
+            switch model.settings.mode {
+            case .dstar: FavouritesList()
+            case .dmr: DmrFavouritesList()
+            }
 
-            Text(model.reflectorStatus)
+            Text(model.settings.mode == .dmr ? model.dmr.talkgroupStatus : model.reflectorStatus)
                 .font(.caption).foregroundStyle(.secondary)
                 .lineLimit(2)
                 .padding(.horizontal, 14).padding(.vertical, 8)
         }
     }
+}
 
-    private var connectButton: some View {
+// D-STAR / DMR / YSF, locked while connected. YSF isn't on the Mac yet.
+struct ModeSwitch: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        Picker("Mode", selection: Binding(
+            get: { model.settings.mode.rawValue },
+            set: { tag in
+                guard model.linkState == .idle, let mode = AppSettings.Mode(rawValue: tag) else { return }
+                model.settings.mode = mode
+            })) {
+            Text("D-STAR").tag(AppSettings.Mode.dstar.rawValue)
+            Text("DMR").tag(AppSettings.Mode.dmr.rawValue)
+            Text("YSF").tag("ysf")
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .disabled(model.linkState != .idle)
+        .help(model.linkState == .idle ? "YSF isn't in the Mac app yet" : "Disconnect to change mode")
+    }
+}
+
+// Connect/Disconnect with a lamp: grey, orange while changing, green.
+struct ConnectButton: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
         let state = model.linkState
         let lamp: Color = switch state {
         case .idle: .secondary.opacity(0.5)
         case .connecting, .disconnecting: .orange
         case .connected: .green
         }
-        return Button {
+        Button {
             if state == .idle { model.connect() } else { model.disconnect() }
         } label: {
             HStack(spacing: 8) {
@@ -114,7 +108,117 @@ struct ControlsSidebar: View {
         .controlSize(.large)
         .keyboardShortcut(.return, modifiers: .command)
         .disabled(state == .idle ? !model.canConnect : state != .connected)
-        .help(state == .idle && model.settings.callsign.count < 3 ? "Set your callsign in Settings first" : "")
+        .help(model.connectHint)
+    }
+}
+
+struct DStarControls: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var settings = model.settings
+        let idle = model.linkState == .idle
+        Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
+            GridRow {
+                Text("Reflector:").gridColumnAlignment(.trailing)
+                ReflectorPicker().disabled(!idle)
+            }
+            GridRow {
+                Text("Module:")
+                HStack(spacing: 6) {
+                    Picker("Target module:", selection: $settings.module) {
+                        Text("Select module...").tag("")
+                        Divider()
+                        ForEach(AppModel.modules, id: \.self) { Text($0).tag($0) }
+                    }
+                    .labelsHidden()
+                    .disabled(!idle)
+                    FavouriteStar(on: model.currentIsFavourite,
+                                  enabled: !settings.reflector.isEmpty && !settings.module.isEmpty) {
+                        model.toggleFavourite()
+                    }
+                }
+            }
+        }
+        ConnectButton()
+    }
+}
+
+struct FavouriteStar: View {
+    let on: Bool
+    let enabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: on ? "star.fill" : "star")
+        }
+        .buttonStyle(.borderless)
+        .foregroundStyle(on ? .yellow : .secondary)
+        .disabled(!enabled)
+        .help(on ? "Remove from favourites" : "Add to favourites")
+    }
+}
+
+// The Linux DMR tab's controls: network, talkgroup (or a DMR ID for a
+// private call), Connect and Scan, and the current subscription.
+struct DmrControls: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let settings = model.settings
+        let connected = model.linkState == .connected
+        Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
+            GridRow {
+                Text("Network:").gridColumnAlignment(.trailing)
+                if settings.brandMeisterConfigured {
+                    Text("BrandMeister")
+                } else {
+                    SettingsLink { Text("Set up in Settings...") }
+                        .help("Set up a DMR network (ID, server, password) in Settings.")
+                }
+            }
+            GridRow {
+                Text("Talkgroup:")
+                HStack(spacing: 6) {
+                    TalkgroupPicker()
+                    FavouriteStar(on: model.currentDmrFavourite != nil, enabled: settings.dmrTalkgroup > 0) {
+                        model.toggleDmrFavourite()
+                    }
+                }
+            }
+            GridRow {
+                Color.clear.frame(width: 1, height: 1)
+                Toggle("Private call", isOn: Binding(get: { settings.dmrPrivateCall },
+                                                     set: { model.setPrivateCall($0) }))
+                    .help("Call a DMR ID (unit to unit) instead of a talkgroup, e.g. 9990 for BrandMeister's Parrot echo test")
+            }
+        }
+        HStack(spacing: 8) {
+            ConnectButton()
+            Toggle(isOn: Binding(get: { model.scanning }, set: { model.setScanning($0) })) {
+                Text(model.scanning ? "Scanning" : "Scan").frame(maxWidth: .infinity)
+            }
+            .toggleStyle(.button)
+            .controlSize(.large)
+            .tint(.orange)
+            .frame(width: 96)
+            .disabled(!model.canScan)
+            .help("""
+                Listen to all favourites ticked for scanning (BrandMeister). PTT is off while scanning; \
+                turning Scan off puts the talkgroup of the last call heard in the talkgroup box.
+                """)
+        }
+        HStack(alignment: .firstTextBaseline) {
+            Text((model.scanning ? "" : "Current subscription: ") + model.subscriptionText)
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button("Unsubscribe") { model.unsubscribe() }
+                .controlSize(.small)
+                .disabled(!connected || model.subscribedId == 0)
+                .help("Stop receiving the current subscription")
+        }
     }
 }
 
@@ -157,42 +261,103 @@ struct FavouritesList: View {
     }
 }
 
-// The Linux reflector box: a drop-down with incremental search. Click it,
-// type, and pick with the arrow keys and Return, or click.
-struct ReflectorPicker: View {
+// DMR favourites: picking one loads it into the talkgroup box (and
+// subscribes, when connected). Group talkgroups get a box ticking them
+// for Scan, as on Linux.
+struct DmrFavouritesList: View {
     @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let favourites = model.settings.dmrFavourites
+        List(selection: Binding<DmrFavourite?>(
+            get: { model.currentDmrFavourite },
+            set: { if let f = $0 { model.pickTalkgroup(f.id, privateCall: f.private) } })) {
+            ForEach(favourites, id: \.self) { favourite in
+                HStack(spacing: 8) {
+                    if favourite.canMonitor {
+                        Toggle("", isOn: Binding(get: { favourite.monitor },
+                                                 set: { model.setMonitor(favourite, $0) }))
+                            .labelsHidden()
+                            .toggleStyle(.checkbox)
+                            .help("Tick to include this talkgroup when scanning")
+                    } else {
+                        Image(systemName: "star.fill").foregroundStyle(.secondary).frame(width: 16)
+                    }
+                    Text(model.favouriteText(favourite)).lineLimit(1)
+                }
+                .tag(favourite)
+                .contextMenu {
+                    Button("Remove from favourites") { model.removeDmrFavourite(favourite) }
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .overlay {
+            if favourites.isEmpty {
+                Text("Pick a talkgroup, then click ☆ to add it here.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center).padding()
+            }
+        }
+        .onDeleteCommand {
+            if let f = model.currentDmrFavourite { model.removeDmrFavourite(f) }
+        }
+    }
+}
+
+// MARK: - Search drop-downs
+
+// One row of a search drop-down.
+struct PickRow: Identifiable {
+    let id: String
+    let title: String
+    var trailing = ""
+    var subtitle = ""
+}
+
+// The Linux editable combo with incremental search, as a button that opens
+// a search field over a list: type, then pick with the arrow keys and
+// Return, or click. submitText, if given, gets first go at Return (e.g. a
+// talkgroup number that isn't listed).
+struct SearchPicker: View {
+    let selection: String
+    let placeholder: String
+    let searchPrompt: String
+    var help = ""
+    let rows: (String) -> [PickRow]
+    let currentID: String?
+    let footer: (String, Int) -> String
+    let onPick: (PickRow) -> Void
+    var submitText: ((String) -> Bool)?
+
     @State private var open = false
     @State private var query = ""
     @State private var highlight = 0
     @FocusState private var searchFocused: Bool
 
     var body: some View {
-        let name = model.settings.reflector
-        let current = model.reflector(named: name)
         Button {
             query = ""
             open = true
         } label: {
             HStack {
-                Text(name.isEmpty ? "Select reflector..." : name)
-                    .font(name.isEmpty ? .body : .body.monospaced())
-                    .foregroundStyle(name.isEmpty ? .secondary : .primary)
+                Text(selection.isEmpty ? placeholder : selection)
+                    .foregroundStyle(selection.isEmpty ? .secondary : .primary)
+                    .lineLimit(1)
                 Spacer(minLength: 4)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity)
         }
-        .help(current.map { [$0.country, $0.comment].filter { !$0.isEmpty }.joined(separator: " — ") } ?? "")
+        .help(help)
         .popover(isPresented: $open, arrowEdge: .trailing) { dropDown }
     }
 
-    private var matches: [Reflector] { reflectorMatches(model.reflectors, query) }
-
     private var dropDown: some View {
-        let list = matches
+        let list = rows(query)
         return VStack(spacing: 0) {
-            TextField("Search reflectors (e.g. 123, XLX123, XRF587)...", text: $query)
+            TextField(searchPrompt, text: $query)
                 .textFieldStyle(.roundedBorder)
                 .focused($searchFocused)
                 .padding(10)
@@ -205,15 +370,21 @@ struct ReflectorPicker: View {
                     highlight = max(highlight - 1, 0)
                     return .handled
                 }
-                .onSubmit { if list.indices.contains(highlight) { pick(list[highlight]) } }
+                .onSubmit {
+                    if let submitText, submitText(query) {
+                        open = false
+                    } else if list.indices.contains(highlight) {
+                        pick(list[highlight])
+                    }
+                }
             Divider()
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(Array(list.enumerated()), id: \.element.id) { index, reflector in
-                            row(reflector, highlighted: index == highlight)
-                                .id(reflector.id)
-                                .onTapGesture { pick(reflector) }
+                        ForEach(Array(list.enumerated()), id: \.element.id) { index, row in
+                            rowView(row, highlighted: index == highlight)
+                                .id(row.id)
+                                .onTapGesture { pick(row) }
                         }
                     }
                 }
@@ -222,7 +393,7 @@ struct ReflectorPicker: View {
                 }
                 .onAppear {
                     // Opened with the current pick highlighted, in view.
-                    if let index = list.firstIndex(where: { $0.name == model.settings.reflector }) {
+                    if let currentID, let index = list.firstIndex(where: { $0.id == currentID }) {
                         highlight = index
                         proxy.scrollTo(list[index].id, anchor: .center)
                     }
@@ -230,7 +401,7 @@ struct ReflectorPicker: View {
                 }
             }
             Divider()
-            Text(query.isEmpty ? model.reflectorStatus : "\(list.count) of \(model.reflectors.count) reflectors")
+            Text(footer(query, list.count))
                 .font(.caption).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 10).padding(.vertical, 6)
@@ -238,16 +409,16 @@ struct ReflectorPicker: View {
         .frame(width: 400, height: 440)
     }
 
-    private func row(_ reflector: Reflector, highlighted: Bool) -> some View {
+    private func rowView(_ row: PickRow, highlighted: Bool) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
-                Text(reflector.name).font(.body.monospaced().weight(.medium))
+                Text(row.title).font(.body.weight(.medium)).lineLimit(1)
                 Spacer()
-                Text(reflector.country).lineLimit(1)
+                Text(row.trailing).lineLimit(1)
                     .foregroundStyle(highlighted ? .white.opacity(0.85) : .secondary)
             }
-            if !reflector.comment.isEmpty {
-                Text(reflector.comment).font(.caption).lineLimit(1)
+            if !row.subtitle.isEmpty {
+                Text(row.subtitle).font(.caption).lineLimit(1)
                     .foregroundStyle(highlighted ? .white.opacity(0.85) : .secondary)
             }
         }
@@ -259,10 +430,78 @@ struct ReflectorPicker: View {
         .contentShape(Rectangle())
     }
 
-    private func pick(_ reflector: Reflector) {
-        model.settings.reflector = reflector.name
+    private func pick(_ row: PickRow) {
+        onPick(row)
         open = false
     }
+}
+
+struct ReflectorPicker: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let name = model.settings.reflector
+        let current = model.reflector(named: name)
+        SearchPicker(
+            selection: name,
+            placeholder: "Select reflector...",
+            searchPrompt: "Search reflectors (e.g. 123, XLX123, XRF587)...",
+            help: current.map { [$0.country, $0.comment].filter { !$0.isEmpty }.joined(separator: " — ") } ?? "",
+            rows: { query in
+                reflectorMatches(model.reflectors, query).map {
+                    PickRow(id: $0.name, title: $0.name, trailing: $0.country, subtitle: $0.comment)
+                }
+            },
+            currentID: name,
+            footer: { query, count in
+                query.isEmpty ? model.reflectorStatus : "\(count) of \(model.reflectors.count) reflectors"
+            },
+            onPick: { model.settings.reflector = $0.id })
+    }
+}
+
+// The talkgroup box: search the BrandMeister directory by number or name,
+// or type any number and press Return (a talkgroup needn't be listed, and
+// a private call's target is a DMR ID).
+struct TalkgroupPicker: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let settings = model.settings
+        let priv = settings.dmrPrivateCall
+        SearchPicker(
+            selection: model.talkgroupText(settings.dmrTalkgroup, privateCall: priv),
+            placeholder: priv ? "Target DMR ID..." : "Select talkgroup...",
+            searchPrompt: priv ? "Target DMR ID, e.g. 9990 (BrandMeister Parrot echo test)"
+                               : "Talkgroup, e.g. 91 (World-wide) or a number/name to search...",
+            rows: { query in priv ? [] : talkgroupMatches(model.dmr.talkgroups, query).map {
+                PickRow(id: String($0.id), title: $0.text)
+            } },
+            currentID: priv ? nil : String(settings.dmrTalkgroup),
+            footer: { query, count in
+                if priv { return "Type the DMR ID and press Return." }
+                return query.isEmpty ? "\(model.dmr.talkgroups.count) talkgroups — or type any number and press Return"
+                                     : "\(count) of \(model.dmr.talkgroups.count) talkgroups"
+            },
+            onPick: { row in model.pickTalkgroup(Int(row.id) ?? 0, privateCall: priv) },
+            submitText: { query in
+                // A plain number is taken as typed, listed or not.
+                let digits = query.trimmingCharacters(in: .whitespaces)
+                guard !digits.isEmpty, digits.allSatisfy(\.isNumber), let id = Int(digits), id > 0,
+                      id <= 16_777_215 else { return false }
+                model.pickTalkgroup(id, privateCall: priv)
+                return true
+            })
+    }
+}
+
+// Digits match talkgroup numbers by prefix ("530" finds 5300-5309...),
+// anything else the name ("zealand").
+func talkgroupMatches(_ talkgroups: [Talkgroup], _ search: String) -> [Talkgroup] {
+    let query = search.trimmingCharacters(in: .whitespaces)
+    guard !query.isEmpty else { return talkgroups }
+    if query.allSatisfy(\.isNumber) { return talkgroups.filter { String($0.id).hasPrefix(query) } }
+    return talkgroups.filter { $0.name.localizedCaseInsensitiveContains(query) }
 }
 
 // A reflector name or number ("XLX09", "098", "XRF7") matches names by
@@ -296,9 +535,9 @@ struct RadioPanel: View {
         VStack(spacing: 14) {
             HStack(alignment: .top, spacing: 14) {
                 DisplayPanel()
-                    .frame(minWidth: 440, maxHeight: .infinity)
+                    .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
                 LastHeardPane()
-                    .frame(minWidth: 340, idealWidth: 430, maxWidth: 560)
+                    .frame(minWidth: 260, maxWidth: 520)
             }
             .frame(maxHeight: .infinity)
             Banners()
@@ -306,7 +545,7 @@ struct RadioPanel: View {
             LevelsStrip()
         }
         .padding(16)
-        .frame(minWidth: 820, minHeight: 560)
+        .frame(minWidth: 720, minHeight: 560)
     }
 
     // A toggle, as on Linux: click or the space bar starts sending, and
@@ -351,21 +590,96 @@ struct DisplayPanel: View {
              : [Color(red: 0.94, green: 0.96, blue: 0.98), Color(red: 0.87, green: 0.91, blue: 0.95)]
     }
 
+    private var isDmr: Bool { model.settings.mode == .dmr }
+    private var receiving: Bool { model.receivingID != nil }
+
     var body: some View {
-        let h = model.header
-        let receiving = model.receivingID != nil
         let transmitting = model.transmitting || model.ptt
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Lamp(label: "RX", on: receiving, color: .green)
                 Spacer()
-                Text("D-STAR").font(.system(size: 22, weight: .bold)).foregroundStyle(accent)
+                Text(isDmr ? "DMR" : "D-STAR").font(.system(size: 22, weight: .bold)).foregroundStyle(accent)
                 Spacer()
                 Lamp(label: "TX", on: transmitting, color: .orange)
             }
             .padding(.bottom, 12)
             line
 
+            if isDmr { dmrFields } else { dstarFields }
+
+            Spacer(minLength: 14)
+            StatusTile()
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 14)
+                .fill(LinearGradient(colors: background, startPoint: .top, endPoint: .bottom)))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .stroke(receiving ? talking.opacity(0.7) : Color.primary.opacity(dark ? 0.12 : 0.15),
+                        lineWidth: receiving ? 2 : 1))
+        .animation(.easeOut(duration: 0.15), value: receiving)
+    }
+
+    // DMR: the network, what's subscribed, and the latest call -- the
+    // callsign from the DMR ID list, its DMR ID, and where it went.
+    @ViewBuilder private var dmrFields: some View {
+        let call = model.lastDmrCall
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            fieldLabel("Network:")
+            Text("BrandMeister").font(.system(size: 20, weight: .semibold))
+            if model.linkState == .connected {
+                Text(model.linkedServer).font(.system(size: 14)).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+        .padding(.top, 12)
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            fieldLabel(model.scanning ? "Scanning:" : "Talkgroup:")
+            Text(model.scanning ? model.scanSubscribed.map(String.init).joined(separator: ", ") : dmrTarget)
+                .font(.system(size: 24, weight: .semibold))
+                .foregroundStyle(model.linkState == .connected ? .primary : .secondary)
+                .lineLimit(1).minimumScaleFactor(0.6)
+        }
+        .padding(.vertical, 12)
+        line
+
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            fieldLabel("From:")
+            Text(call.map { model.dmr.callsign($0.srcId) ?? String($0.srcId) } ?? "—")
+                .font(.system(size: 52, weight: .bold, design: .monospaced))
+                .foregroundStyle(receiving ? talking : .primary)
+                .lineLimit(1).minimumScaleFactor(0.5)
+                .textSelection(.enabled)
+        }
+        .padding(.top, 10)
+        Text(call.map { "\(Self.time.string(from: $0.start))  •  DMR" } ?? " ")
+            .font(.system(size: 17, weight: .medium).monospacedDigit())
+            .foregroundStyle(.secondary)
+            .padding(.bottom, 12)
+
+        Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 8) {
+            GridRow {
+                fieldLabel("DMR ID:"); value(call.map { String($0.srcId) } ?? "—")
+            }
+            GridRow {
+                fieldLabel("To:")
+                Text(call.map { model.dmr.talkgroupText($0.dstId) } ?? "—")
+                    .font(.system(size: 17, weight: .medium)).textSelection(.enabled)
+            }
+        }
+    }
+
+    // The subscription while connected, otherwise the talkgroup box.
+    private var dmrTarget: String {
+        if model.linkState == .connected { return model.subscriptionText }
+        let s = model.settings
+        return s.dmrTalkgroup == 0 ? "—" : model.talkgroupText(s.dmrTalkgroup, privateCall: s.dmrPrivateCall)
+    }
+
+    @ViewBuilder private var dstarFields: some View {
+        let h = model.header
             HStack(alignment: .firstTextBaseline, spacing: 12) {
                 fieldLabel("Reflector:")
                 Text(linkText).font(.system(size: 24, weight: .semibold, design: .monospaced))
@@ -404,20 +718,6 @@ struct DisplayPanel: View {
                         .gridCellColumns(3)
                 }
             }
-
-            Spacer(minLength: 14)
-            StatusTile()
-        }
-        .padding(20)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 14)
-                .fill(LinearGradient(colors: background, startPoint: .top, endPoint: .bottom)))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .stroke(receiving ? talking.opacity(0.7) : Color.primary.opacity(dark ? 0.12 : 0.15),
-                        lineWidth: receiving ? 2 : 1))
-        .animation(.easeOut(duration: 0.15), value: receiving)
     }
 
     private var line: some View { Rectangle().fill(Color.primary.opacity(0.12)).frame(height: 1) }
@@ -436,12 +736,13 @@ struct DisplayPanel: View {
 
     private func fieldLabel(_ text: String) -> some View {
         Text(text).font(.system(size: 15, weight: .medium)).foregroundStyle(accent.opacity(0.85))
+            .lineLimit(1).fixedSize()
             .gridColumnAlignment(.trailing)
     }
 
     private func value(_ text: String) -> some View {
         Text(text).font(.system(size: 17, weight: .medium, design: .monospaced)).textSelection(.enabled)
-            .frame(minWidth: 110, alignment: .leading)
+            .frame(minWidth: 80, alignment: .leading)
     }
 }
 
@@ -532,10 +833,14 @@ struct LevelsStrip: View {
 
 // Last Heard, in a box beside the display and as tall as it.
 struct LastHeardPane: View {
+    @Environment(AppModel.self) private var model
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Last Heard").font(.headline).padding(.horizontal, 4)
-            LastHeardTable()
+            Group {
+                if model.settings.mode == .dmr { DmrLastHeardTable() } else { LastHeardTable() }
+            }
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.12), lineWidth: 1))
         }
@@ -654,4 +959,35 @@ struct LevelMeter: View {
     }
 
     private var color: Color { db >= -3 ? .red : db >= -12 ? .yellow : .green }
+}
+
+// The Linux DMR columns: Time, Callsign ("ZL2MIM (5300123)"), Talkgroup.
+// Double-click a call to reply on its talkgroup (leaving Scan if on).
+struct DmrLastHeardTable: View {
+    @Environment(AppModel.self) private var model
+    @State private var selection: DmrHeardEntry.ID?
+
+    private static let time: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    var body: some View {
+        Table(model.dmrHeard, selection: $selection) {
+            TableColumn("Time") { Text(Self.time.string(from: $0.start)).monospacedDigit() }
+                .width(min: 60, ideal: 70)
+            TableColumn("Callsign") { Text(model.dmr.callsignText($0.srcId)) }
+            TableColumn("Talkgroup") { Text(model.dmr.talkgroupText($0.dstId)) }
+        }
+        .contextMenu(forSelectionType: DmrHeardEntry.ID.self) { ids in
+            if let id = ids.first, let entry = model.dmrHeard.first(where: { $0.id == id }) {
+                Button("Reply on \(model.dmr.talkgroupText(entry.dstId))") { model.replyOn(entry) }
+            }
+        } primaryAction: { ids in
+            if let id = ids.first, let entry = model.dmrHeard.first(where: { $0.id == id }) { model.replyOn(entry) }
+        }
+        .help("Double-click a call to reply on its talkgroup")
+        .frame(minHeight: 140)
+    }
 }

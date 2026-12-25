@@ -7,6 +7,7 @@
 #include <chrono>
 #include <algorithm>
 #include <deque>
+#include <functional>
 #include <sstream>
 #include <mutex>
 #include <thread>
@@ -15,6 +16,8 @@
 #include "audio_gain.h"
 #include "auto_level.h"
 #include "dextra_client.h"
+#include "dmr_rewind.h"
+#include "http_get.h"
 #include "dvcontroller.h"
 #include "vocoder_pipeline.h"
 #include "wav_recorder.h"
@@ -133,11 +136,27 @@ struct DV3KSession::Impl {
 
 
     // Declared in construction order; stop() tears them down in reverse.
+    // One of client (D-Star) and rewind (BrandMeister) is live at a time.
     std::unique_ptr<SerialDV::DVController> dv;
     std::unique_ptr<audio::VocoderPipeline> vocoder;
     std::unique_ptr<dextra::DextraClient> client;
+    std::unique_ptr<dmr::rewind::RewindClient> rewind;
     std::thread network;
     std::thread transmitter;
+    std::atomic<bool> running{false};
+
+    // The protocol's side of a transmission, for transmitLoop(): begin at
+    // the press, frame for each encoded AMBE frame (on the vocoder's reply
+    // thread), end once the vocoder has drained after the release.
+    std::function<void()> txBegin;
+    std::function<void(const uint8_t *)> txFrame;
+    std::function<void()> txEnd;
+
+    // DMR: the next transmission's target, and what's subscribed (main
+    // thread), so stop() can unsubscribe it.
+    std::atomic<unsigned> talkgroup{0};
+    std::atomic<bool> privateCall{false};
+    std::vector<std::pair<unsigned, bool>> subscriptions;
 
     void post(DV3KEvent event) {
         std::lock_guard<std::mutex> lock(eventMutex);
@@ -177,22 +196,19 @@ struct DV3KSession::Impl {
         bool transmitting = false;
         bool buffering = true;
         size_t drainLeft = 0; // frames still to send after a release
-        uint16_t streamId = 0;
         unsigned int frames = 0;
         int txPeak = 0;
         short pcm[kFrame];
-        dextra::DextraClient *c = client.get();
 
         auto sendFrame = [&] {
             capture.pop(pcm, kFrame);
             for (short v : pcm) txPeak = std::max(txPeak, std::abs(int(v)));
-            uint16_t id = streamId;
-            if (vocoder->encode(pcm, [c, id](const uint8_t *ambe) { c->sendLiveTxFrame(id, ambe); })) frames++;
+            if (vocoder->encode(pcm, [this](const uint8_t *ambe) { txFrame(ambe); })) frames++;
         };
 
         auto endTransmission = [&] {
             vocoder->drain();
-            c->endLiveTx(streamId);
+            txEnd();
             transmitting = false;
             DV3KEvent event;
             event.kind = DV3KEvent::TxEnd;
@@ -204,7 +220,7 @@ struct DV3KSession::Impl {
         };
 
         auto next = std::chrono::steady_clock::now();
-        while (dextra::g_running) {
+        while (running) {
             next += kFramePeriod;
             std::this_thread::sleep_until(next);
             // Fell well behind (machine asleep, debugger): start the clock again.
@@ -219,7 +235,7 @@ struct DV3KSession::Impl {
             }
 
             if (pressed && !transmitting) {
-                streamId = c->beginLiveTx();
+                txBegin();
                 transmitting = true;
                 buffering = true;
                 drainLeft = 0;
@@ -258,18 +274,44 @@ struct DV3KSession::Impl {
         if (transmitting) endTransmission();
     }
 
+    // DMR: a 60 ms voice burst being assembled from encode replies (the
+    // Linux dmr_audio.cpp Burst). Filled on the vocoder's reply thread;
+    // txEnd only looks at it after VocoderPipeline::drain().
+    uint32_t burstStream = 0;
+    uint8_t burst[3][dmr::AMBE_FRAME_SIZE];
+    int burstCount = 0;
+
+    void addToBurst(const uint8_t *ambe) {
+        std::memcpy(burst[burstCount++], ambe, dmr::AMBE_FRAME_SIZE);
+        if (burstCount == 3) {
+            rewind->sendVoiceFrame(burstStream, burst[0], burst[1], burst[2]);
+            burstCount = 0;
+        }
+    }
+
     void stop() {
+        running = false;
         dextra::g_running = 0;
+        dmr::g_running = 0;
         if (transmitter.joinable()) transmitter.join(); // ends any transmission first
         if (network.joinable()) network.join();
         if (client) client->disconnect();
         client.reset();
+        if (rewind) {
+            // Dropped explicitly rather than left for the server to clean up.
+            for (auto [id, priv] : subscriptions)
+                rewind->unsubscribe(id, priv ? dmr::rewind::SessionType::PrivateVoice : dmr::rewind::SessionType::GroupVoice);
+            rewind->disconnect();
+        }
+        subscriptions.clear();
+        rewind.reset();
         vocoder.reset(); // waits for what's in flight
         if (dv) dv->close();
         dv.reset();
         recorder.stop();
         ptt = false;
         dextra::g_running = 1;
+        dmr::g_running = 1;
     }
 
     ~Impl() { stop(); }
@@ -277,17 +319,17 @@ struct DV3KSession::Impl {
 
 DV3KSession::DV3KSession() : m_impl(std::make_shared<Impl>()) {}
 
-std::string DV3KSession::openThumbDV(const std::string &device) {
+std::string DV3KSession::openThumbDV(const std::string &device, bool dmr) {
     Impl &s = *m_impl;
     s.dv = std::make_unique<SerialDV::DVController>();
     if (!s.dv->open(device)) {
         s.dv.reset();
         return "Failed to open ThumbDV " + device;
     }
-    s.vocoder = std::make_unique<audio::VocoderPipeline>(*s.dv, SerialDV::DVRate3600x2400);
+    s.vocoder = std::make_unique<audio::VocoderPipeline>(*s.dv, dmr ? SerialDV::DVRate3600x2450 : SerialDV::DVRate3600x2400);
     if (!s.vocoder->ok()) {
         s.stop();
-        return "ThumbDV " + device + " didn't accept D-Star's AMBE rate";
+        return "ThumbDV " + device + (dmr ? " didn't accept DMR's AMBE+2 rate" : " didn't accept D-Star's AMBE rate");
     }
     return {};
 }
@@ -327,10 +369,111 @@ std::string DV3KSession::connectDExtra(const std::string &host, char module, con
     if (!client->link()) return "Reflector did not accept the connection (NAK or timeout)";
 
     s.client = std::move(client);
+    auto streamId = std::make_shared<uint16_t>(0);
+    s.txBegin = [impl, streamId] { *streamId = impl->client->beginLiveTx(); };
+    s.txFrame = [impl, streamId](const uint8_t *ambe) { impl->client->sendLiveTxFrame(*streamId, ambe); };
+    s.txEnd = [impl, streamId] { impl->client->endLiveTx(*streamId); };
+    s.running = true;
     s.network = std::thread([impl]() { impl->client->run(); });
     s.transmitter = std::thread([impl]() { impl->transmitLoop(); });
     s.post(std::string("Linked to ") + host + " module " + module);
     return {};
+}
+
+std::string DV3KSession::connectBrandMeister(const std::string &server, unsigned dmrId, const std::string &password) {
+    Impl &s = *m_impl;
+    if (!s.vocoder) return "ThumbDV is not open";
+    Impl *impl = m_impl.get();
+
+    std::string host = server;
+    uint16_t port = dmr::rewind::DEFAULT_PORT;
+    size_t colon = host.rfind(':');
+    if (colon != std::string::npos) {
+        port = static_cast<uint16_t>(std::atoi(host.c_str() + colon + 1));
+        host = host.substr(0, colon);
+    }
+
+    auto client = std::make_unique<dmr::rewind::RewindClient>();
+    dmr::g_running = 1;
+    s.lastReceive = 0;
+    if (!client->open(host, port)) return "Failed to open network socket to " + server;
+    client->setIdentity(dmrId, password, "DV3000Client");
+    // Each burst's 3 AMBE+2 frames, decoded in order (makeVoiceRxHandler).
+    client->setVoiceRxSink([impl](const uint8_t *a0, const uint8_t *a1, const uint8_t *a2) {
+        for (const uint8_t *ambe : {a0, a1, a2})
+            impl->vocoder->decode(ambe, [impl](const short *pcm) { impl->receive(pcm); });
+    });
+    client->setHeaderSink([impl](uint32_t src, uint32_t dst) {
+        DV3KEvent event;
+        event.kind = DV3KEvent::DmrHeader;
+        event.srcId = src;
+        event.dstId = dst;
+        event.text = "RX " + std::to_string(src) + " -> " + std::to_string(dst);
+        impl->post(std::move(event));
+    });
+    dmr::LinkResult result = client->link();
+    if (result != dmr::LinkResult::Success) {
+        client->disconnect();
+        return std::string("Master rejected the connection: ") + dmr::ToString(result);
+    }
+
+    s.rewind = std::move(client);
+    s.txBegin = [impl] {
+        impl->burstCount = 0;
+        impl->burstStream = impl->rewind->beginVoiceTx(
+            impl->talkgroup.load(), impl->privateCall.load() ? dmr::CallType::Private : dmr::CallType::Group);
+    };
+    s.txFrame = [impl](const uint8_t *ambe) { impl->addToBurst(ambe); };
+    s.txEnd = [impl] {
+        // A partial burst (released part-way through its 3 frames) goes
+        // out padded with silence rather than short.
+        if (impl->burstCount > 0) {
+            static const short silence[kFrame] = {};
+            for (int i = impl->burstCount; i < 3; i++)
+                impl->vocoder->encode(silence, [impl](const uint8_t *ambe) { impl->addToBurst(ambe); });
+            impl->vocoder->drain();
+            impl->burstCount = 0; // a padding frame that failed: drop the partial burst
+        }
+        impl->rewind->endVoiceTx(impl->burstStream);
+    };
+    s.running = true;
+    s.network = std::thread([impl]() {
+        impl->rewind->run();
+        if (impl->running) impl->post("dmr: the master stopped answering");
+    });
+    s.transmitter = std::thread([impl]() { impl->transmitLoop(); });
+    s.post("Logged in to " + server + " as DMR ID " + std::to_string(dmrId));
+    return {};
+}
+
+void DV3KSession::subscribe(unsigned id, bool privateCall) {
+    Impl &s = *m_impl;
+    if (!s.rewind || id == 0) return;
+    s.rewind->subscribe(id, privateCall ? dmr::rewind::SessionType::PrivateVoice : dmr::rewind::SessionType::GroupVoice);
+    s.subscriptions.emplace_back(id, privateCall);
+}
+
+void DV3KSession::unsubscribe(unsigned id, bool privateCall) {
+    Impl &s = *m_impl;
+    if (!s.rewind || id == 0) return;
+    s.rewind->unsubscribe(id, privateCall ? dmr::rewind::SessionType::PrivateVoice : dmr::rewind::SessionType::GroupVoice);
+    auto &subs = s.subscriptions;
+    subs.erase(std::remove(subs.begin(), subs.end(), std::make_pair(id, privateCall)), subs.end());
+}
+
+void DV3KSession::setTalkgroup(unsigned id, bool privateCall) {
+    m_impl->talkgroup = id;
+    m_impl->privateCall = privateCall;
+}
+
+std::string DV3KSession::httpGet(const std::string &host, const std::string &path, std::string &error) {
+    std::string body;
+    error.clear();
+    if (!httpGetRaw(host, path, 80, body, error)) {
+        if (error.empty()) error = "HTTP request to " + host + " failed";
+        return {};
+    }
+    return body;
 }
 
 void DV3KSession::stop() { m_impl->stop(); }

@@ -15,7 +15,6 @@ struct Reflector: Identifiable, Hashable, Sendable {
 struct HeardEntry: Identifiable {
     let id = UUID()
     let start: Date
-    var end: Date // the over's last frame so far, for knowing when it's over
     let callsign: String // MY, with "/MY2" when there's a suffix
     let reflector: String
     let module: String
@@ -30,7 +29,15 @@ struct ReceivedHeader {
 
 // DV3KEvent::Kind (Swift doesn't import an enum nested in a C++ struct).
 private enum EventKind: Int32 {
-    case none = 0, log, rxHeader, rxMessage, txStart, txEnd
+    case none = 0, log, rxHeader, rxMessage, txStart, txEnd, dmrHeader
+}
+
+// One row of the DMR Last Heard: Time, Callsign, Talkgroup (Linux columns).
+struct DmrHeardEntry: Identifiable {
+    let id = UUID()
+    let start: Date
+    let srcId: Int
+    let dstId: Int
 }
 
 // The app's state and the one live session, driven from the window.
@@ -40,6 +47,7 @@ final class AppModel {
     enum LinkState { case idle, connecting, connected, disconnecting }
 
     let settings = AppSettings()
+    let dmr = DmrDirectory()
 
     private(set) var reflectors: [Reflector] = []
     private(set) var reflectorStatus = "Loading reflectors…"
@@ -53,11 +61,29 @@ final class AppModel {
     var connectError: String?
     private(set) var linkedReflector = ""
     private(set) var linkedModule = ""
+    // The mode of the live (or connecting) session; the switch is locked
+    // to it until Disconnect.
+    private(set) var linkedMode = AppSettings.Mode.dstar
+    private(set) var linkedServer = ""
     private(set) var transmitting = false
     private(set) var ptt = false
-    // The row of the transmission being received, while it lasts.
-    private(set) var receivingID: HeardEntry.ID?
+    // The row of the transmission being received (in lastHeard or
+    // dmrHeard), while it lasts, and when its header came.
+    private(set) var receivingID: UUID?
+    @ObservationIgnored private var receivingStart = Date.distantPast
     private(set) var lastHeard: [HeardEntry] = []
+    private(set) var dmrHeard: [DmrHeardEntry] = []
+
+    // DMR (BrandMeister): what's subscribed -- the talkgroup box's target
+    // once picked or keyed up to -- and Scan, which subscribes every
+    // favourite ticked for it instead, with PTT off (the Linux design).
+    // A new subscription (another talkgroup, Scan on or off, connect and
+    // disconnect) clears the display's last call, as a new link clears the
+    // D-Star header.
+    private(set) var subscribedId = 0 { didSet { if subscribedId != oldValue { lastDmrCall = nil } } }
+    private(set) var subscribedPrivate = false { didSet { if subscribedPrivate != oldValue { lastDmrCall = nil } } }
+    private(set) var scanning = false { didSet { if scanning != oldValue { lastDmrCall = nil } } }
+    private(set) var scanSubscribed: [Int] = []
     private(set) var header = ReceivedHeader()
     // When the header box's header arrived, nil after connect and disconnect.
     private(set) var headerTime: Date?
@@ -97,6 +123,8 @@ final class AppModel {
     }
 
     var receiving: HeardEntry? { lastHeard.first { $0.id == receivingID } }
+    // The latest DMR call, for the display; kept after it ends.
+    private(set) var lastDmrCall: DmrHeardEntry?
 
     func reflector(named name: String) -> Reflector? { reflectors.first { $0.name == name } }
 
@@ -152,11 +180,32 @@ final class AppModel {
 
     // As on Linux, a module must have been chosen ("Select module..." isn't one).
     var canConnect: Bool {
-        linkState == .idle && reflector(named: settings.reflector) != nil && !settings.module.isEmpty
-            && settings.callsign.count >= 3 && !settings.thumbdvTarget.isEmpty
+        guard linkState == .idle, !settings.thumbdvTarget.isEmpty else { return false }
+        switch settings.mode {
+        case .dstar:
+            return reflector(named: settings.reflector) != nil && !settings.module.isEmpty && settings.callsign.count >= 3
+        case .dmr:
+            return settings.brandMeisterConfigured
+        }
+    }
+
+    // Why Connect is greyed out, for its tooltip.
+    var connectHint: String {
+        guard linkState == .idle, !canConnect else { return "" }
+        if settings.thumbdvTarget.isEmpty { return "Set your ThumbDV in Settings first" }
+        switch settings.mode {
+        case .dstar:
+            return settings.callsign.count < 3 ? "Set your callsign in Settings first" : ""
+        case .dmr:
+            return settings.brandMeisterConfigured ? "" : "Set up a DMR network (ID, server, password) in Settings."
+        }
     }
 
     func connect() {
+        if settings.mode == .dmr {
+            connectBrandMeister()
+            return
+        }
         guard linkState == .idle, let target = reflector(named: settings.reflector) else { return }
         let module = settings.module
         let thumbdv = settings.thumbdvTarget
@@ -169,22 +218,16 @@ final class AppModel {
         let channel = settings.inputChannel
 
         linkState = .connecting
+        linkedMode = .dstar
         setStatus("Connecting to \(target.host)...")
         let box = SessionBox()
         self.box = box
-        applyLevels()
-        thumbdvSlow = false
-        slowPolls = 0
-        fastPolls = 0
-        thumbdvShared = false
-        foreignSeen = 0
-        foreignTimes = []
-        thumbdvDown = false
+        resetSessionState()
 
         Task {
             // Opening the ThumbDV and linking block for up to several seconds.
             let error = await Task.detached { () -> String in
-                var error = String(box.session.openThumbDV(std.string(thumbdv)))
+                var error = String(box.session.openThumbDV(std.string(thumbdv), false))
                 if !error.isEmpty { return error }
                 box.session.setTxMessage(std.string(message))
                 box.session.setSuffix(std.string(suffix))
@@ -193,28 +236,7 @@ final class AppModel {
                 if !error.isEmpty { box.session.stop() }
                 return error
             }.value
-            guard error.isEmpty else {
-                self.box = nil
-                linkState = .idle
-                setStatus("Connect failed: " + error, error: true)
-                log("Connect failed: " + error)
-                connectError = error
-                return
-            }
-
-            let audio = SessionAudio(box: box)
-            do {
-                log("Playing through " + (try audio.startPlayback(device: output)))
-                log("Transmitting from " + (try audio.startCapture(device: input, channel: channel)))
-            } catch {
-                audio.stop()
-                log("Connect failed: \(error)")
-                connectError = "\(error)"
-                linkState = .connected // so disconnect() tears the link down
-                disconnect(status: "Connect failed: \(error)", error: true)
-                return
-            }
-            self.audio = audio
+            guard startAudio(box, error: error, output: output, input: input, channel: channel) else { return }
             linkedReflector = target.name
             linkedModule = module
             header = ReceivedHeader()
@@ -224,6 +246,87 @@ final class AppModel {
             setStatus(connectedStatus)
             startPolling()
         }
+    }
+
+    // Logs in to the BrandMeister master over Open DMR Terminal, as the
+    // Linux DMR tab does, then subscribes to the talkgroup box's target.
+    private func connectBrandMeister() {
+        guard linkState == .idle, settings.brandMeisterConfigured else { return }
+        let server = settings.bmServer.trimmingCharacters(in: .whitespaces)
+        let dmrId = UInt32(clamping: settings.dmrId)
+        let password = settings.bmPassword
+        let thumbdv = settings.thumbdvTarget
+        let output = findDevice(settings.outputDevice, .output)
+        let input = findDevice(settings.inputDevice, .input)
+        let channel = settings.inputChannel
+
+        linkState = .connecting
+        linkedMode = .dmr
+        linkedServer = server
+        setStatus("Connecting to \(server)...")
+        let box = SessionBox()
+        self.box = box
+        resetSessionState()
+
+        Task {
+            let error = await Task.detached { () -> String in
+                var error = String(box.session.openThumbDV(std.string(thumbdv), true))
+                if !error.isEmpty { return error }
+                error = String(box.session.connectBrandMeister(std.string(server), dmrId, std.string(password)))
+                if !error.isEmpty { box.session.stop() }
+                return error
+            }.value
+            guard startAudio(box, error: error, output: output, input: input, channel: channel) else { return }
+            linkState = .connected
+            connectedStatus = "Connected to \(server)"
+            setStatus(connectedStatus)
+            startPolling()
+            subscribeToTalkgroupBox()
+        }
+    }
+
+    private func resetSessionState() {
+        applyLevels()
+        thumbdvSlow = false
+        slowPolls = 0
+        fastPolls = 0
+        thumbdvShared = false
+        foreignSeen = 0
+        foreignTimes = []
+        thumbdvDown = false
+        subscribedId = 0
+        subscribedPrivate = false
+        scanning = false
+        scanSubscribed = []
+        lastDmrCall = nil
+    }
+
+    // After the link is up (error empty): starts playback and capture.
+    // False if either the link or the audio failed, with that reported.
+    private func startAudio(_ box: SessionBox, error: String, output: AudioDevice?, input: AudioDevice?,
+                            channel: Int) -> Bool {
+        guard error.isEmpty else {
+            self.box = nil
+            linkState = .idle
+            setStatus("Connect failed: " + error, error: true)
+            log("Connect failed: " + error)
+            connectError = error
+            return false
+        }
+        let audio = SessionAudio(box: box)
+        do {
+            log("Playing through " + (try audio.startPlayback(device: output)))
+            log("Transmitting from " + (try audio.startCapture(device: input, channel: channel)))
+        } catch {
+            audio.stop()
+            log("Connect failed: \(error)")
+            connectError = "\(error)"
+            linkState = .connected // so disconnect() tears the link down
+            disconnect(status: "Connect failed: \(error)", error: true)
+            return false
+        }
+        self.audio = audio
+        return true
     }
 
     func disconnect(status finalStatus: String? = nil, error: Bool = false) {
@@ -247,6 +350,11 @@ final class AppModel {
             header = ReceivedHeader()
             headerTime = nil
             thumbdvShared = false
+            subscribedId = 0
+            subscribedPrivate = false
+            scanning = false
+            scanSubscribed = []
+            lastDmrCall = nil
             linkState = .idle
             setStatus(finalStatus ?? "Disconnected.", error: error)
         }
@@ -290,7 +398,8 @@ final class AppModel {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH-mm-ss"
-        let name = "\(formatter.string(from: Date())) D-Star \(linkedReflector) \(linkedModule)"
+        let what = linkedMode == .dmr ? "DMR BrandMeister" : "D-Star \(linkedReflector) \(linkedModule)"
+        let name = "\(formatter.string(from: Date())) \(what)"
             .replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
         let url = folder.appendingPathComponent(name + ".wav")
         let error = String(box.session.startRecording(std.string(url.path)))
@@ -304,10 +413,19 @@ final class AppModel {
 
     // MARK: PTT
 
-    var canTransmit: Bool { linkState == .connected }
+    // DMR also needs a target, and PTT is off while scanning (Linux).
+    var canTransmit: Bool {
+        guard linkState == .connected else { return false }
+        return linkedMode == .dstar || (!scanning && settings.dmrTalkgroup > 0)
+    }
 
     func setPtt(_ on: Bool) {
         let on = on && canTransmit
+        if on && linkedMode == .dmr {
+            // Keying up also makes RX follow the target, as on Linux.
+            box?.session.setTalkgroup(UInt32(settings.dmrTalkgroup), settings.dmrPrivateCall)
+            subscribeToTalkgroupBox()
+        }
         ptt = on
         box?.session.setPtt(on)
     }
@@ -325,17 +443,16 @@ final class AppModel {
     private func tick() {
         drainEvents()
         guard let box else { return }
-        if let index = lastHeard.firstIndex(where: { $0.id == receivingID }) {
+        if receivingID != nil {
             // The header comes before the over's first frame, so until that
             // frame is decoded the last frame is the previous over's (or
             // none): only frames after this row's header count.
             let now = Date()
             let since = box.session.msSinceReceive()
             let lastFrame = since >= 0 ? now.addingTimeInterval(-since / 1000) : nil
-            if let lastFrame, lastFrame >= lastHeard[index].start {
-                lastHeard[index].end = lastFrame
+            if let lastFrame, lastFrame >= receivingStart {
                 if since > Self.receiveGapMs { receivingID = nil }
-            } else if now.timeIntervalSince(lastHeard[index].start) > Self.noAudioTimeout {
+            } else if now.timeIntervalSince(receivingStart) > Self.noAudioTimeout {
                 receivingID = nil // a header with no audio after it
             }
         }
@@ -455,11 +572,12 @@ final class AppModel {
             case .rxHeader:
                 let my = String(event.myCall), my2 = String(event.myCall2)
                 let callsign = my2.isEmpty ? my : "\(my)/\(my2)"
-                let entry = HeardEntry(start: Date(), end: Date(), callsign: callsign,
+                let entry = HeardEntry(start: Date(), callsign: callsign,
                                        reflector: linkedReflector, module: linkedModule)
                 lastHeard.insert(entry, at: 0)
                 if lastHeard.count > Self.maxLastHeard { lastHeard.removeLast(lastHeard.count - Self.maxLastHeard) }
                 receivingID = entry.id
+                receivingStart = entry.start
                 header = ReceivedHeader(myCall: dash(my), myCall2: dash(my2), urCall: dash(String(event.urCall)),
                                         rpt1: dash(String(event.rpt1)), rpt2: dash(String(event.rpt2)))
                 headerTime = entry.start
@@ -473,6 +591,13 @@ final class AppModel {
                 if let index = lastHeard.prefix(10).firstIndex(where: { $0.callsign == callsign }) {
                     lastHeard[index].message = message
                 }
+            case .dmrHeader:
+                let entry = DmrHeardEntry(start: Date(), srcId: Int(event.srcId), dstId: Int(event.dstId))
+                dmrHeard.insert(entry, at: 0)
+                lastDmrCall = entry
+                if dmrHeard.count > Self.maxLastHeard { dmrHeard.removeLast(dmrHeard.count - Self.maxLastHeard) }
+                receivingID = entry.id
+                receivingStart = entry.start
             case .txStart:
                 transmitting = true
             case .txEnd:
@@ -489,6 +614,179 @@ final class AppModel {
     }
 
     private func dash(_ s: String) -> String { s.isEmpty ? "—" : s }
+
+    // MARK: DMR talkgroups, subscriptions and Scan
+
+    // The talkgroup box's text: "91 — World-wide", or a private call's ID.
+    func talkgroupText(_ id: Int, privateCall: Bool) -> String {
+        if id == 0 { return "" }
+        return privateCall ? "\(id) (private call)" : dmr.talkgroupText(id)
+    }
+
+    // Picks a talkgroup (or private-call ID) for the box. While connected
+    // it's subscribed straight away -- picking from the list is a definite
+    // choice, unlike Linux's free-typed box, which waits for PTT.
+    func pickTalkgroup(_ id: Int, privateCall: Bool) {
+        settings.dmrTalkgroup = id
+        settings.dmrPrivateCall = privateCall
+        if scanning { stopScan(to: .box) } else { subscribeToTalkgroupBox() }
+    }
+
+    func setPrivateCall(_ on: Bool) {
+        settings.dmrPrivateCall = on
+    }
+
+    // Subscribes to the box's target in place of the previous one
+    // (BrandMeister subscriptions add up otherwise).
+    func subscribeToTalkgroupBox() {
+        guard let box, linkState == .connected, linkedMode == .dmr, !scanning else { return }
+        let id = settings.dmrTalkgroup, priv = settings.dmrPrivateCall
+        guard id > 0, id != subscribedId || priv != subscribedPrivate else { return }
+        if subscribedId != 0 { box.session.unsubscribe(UInt32(subscribedId), subscribedPrivate) }
+        // 4000 is BrandMeister's "disconnect": nothing to subscribe to.
+        if id == 4000 {
+            subscribedId = 0
+            subscribedPrivate = false
+            return
+        }
+        box.session.subscribe(UInt32(id), priv)
+        subscribedId = id
+        subscribedPrivate = priv
+        log("dmr: subscribed to \(priv ? "DMR ID" : "TG") \(id)")
+    }
+
+    func unsubscribe() {
+        guard let box, subscribedId != 0 else { return }
+        box.session.unsubscribe(UInt32(subscribedId), subscribedPrivate)
+        log("dmr: unsubscribed from \(subscribedId)")
+        subscribedId = 0
+        subscribedPrivate = false
+    }
+
+    // The Linux "Current subscription:" line.
+    var subscriptionText: String {
+        if scanning { return "Scanning: TG " + scanSubscribed.map(String.init).joined(separator: ", ") }
+        if subscribedId == 0 { return "None" }
+        return talkgroupText(subscribedId, privateCall: subscribedPrivate)
+    }
+
+    var monitoredTalkgroups: [Int] {
+        settings.dmrFavourites.filter { $0.canMonitor && $0.monitor }.map(\.id)
+    }
+
+    var canScan: Bool { linkState == .connected && linkedMode == .dmr && (scanning || !monitoredTalkgroups.isEmpty) }
+
+    // Turning Scan off moves to the talkgroup of the last call heard while
+    // scanning -- one of the scanned talkgroups, never a private call to us
+    // or a call from before the scan (those leave the box as it was).
+    func setScanning(_ on: Bool) {
+        if on {
+            startScan()
+        } else {
+            let last = dmrHeard.first { $0.start >= scanStartedAt && scanSubscribed.contains($0.dstId) }
+            stopScan(to: last.map { .talkgroup($0.dstId) } ?? .previous)
+        }
+    }
+
+    @ObservationIgnored private var scanStartedAt = Date.distantFuture
+
+    // Listens to every favourite ticked for Scan at once, PTT off.
+    private func startScan() {
+        guard let box, canScan, !scanning else { return }
+        setPtt(false)
+        preScan = (subscribedId, subscribedPrivate)
+        if subscribedId != 0 { box.session.unsubscribe(UInt32(subscribedId), subscribedPrivate) }
+        subscribedId = 0
+        subscribedPrivate = false
+        for id in monitoredTalkgroups { box.session.subscribe(UInt32(id), false) }
+        scanSubscribed = monitoredTalkgroups
+        scanStartedAt = Date()
+        scanning = true
+        log("dmr: scanning \(scanSubscribed.count) talkgroups")
+    }
+
+    // Where leaving Scan goes: a talkgroup heard while scanning (or
+    // double-clicked in Last Heard), put in the box and subscribed ready to
+    // reply; the box as it is (just picked); or, with no call heard, back
+    // to whatever was subscribed before the scan -- nothing, if nothing was.
+    enum ScanExit { case talkgroup(Int), box, previous }
+    @ObservationIgnored private var preScan = (id: 0, priv: false)
+
+    func stopScan(to exit: ScanExit) {
+        guard let box else { return }
+        for id in scanSubscribed { box.session.unsubscribe(UInt32(id), false) }
+        scanSubscribed = []
+        let was = scanning
+        scanning = false
+        switch exit {
+        case .talkgroup(let id):
+            settings.dmrTalkgroup = id
+            settings.dmrPrivateCall = false
+            subscribeToTalkgroupBox()
+        case .box:
+            subscribeToTalkgroupBox()
+        case .previous:
+            if preScan.id != 0 {
+                box.session.subscribe(UInt32(preScan.id), preScan.priv)
+                subscribedId = preScan.id
+                subscribedPrivate = preScan.priv
+            }
+        }
+        if was { log("dmr: scan stopped, subscribed to \(subscribedId == 0 ? "nothing" : String(subscribedId))") }
+    }
+
+    // A Scan tick changed: followed at once while scanning.
+    func setMonitor(_ favourite: DmrFavourite, _ on: Bool) {
+        guard let index = settings.dmrFavourites.firstIndex(of: favourite) else { return }
+        settings.dmrFavourites[index].monitor = on
+        guard scanning, let box else { return }
+        if on, !scanSubscribed.contains(favourite.id) {
+            box.session.subscribe(UInt32(favourite.id), false)
+            scanSubscribed.append(favourite.id)
+        } else if !on, scanSubscribed.contains(favourite.id) {
+            box.session.unsubscribe(UInt32(favourite.id), false)
+            scanSubscribed.removeAll { $0 == favourite.id }
+        }
+        if scanSubscribed.isEmpty { setScanning(false) }
+    }
+
+    // Double-clicking a Last Heard call: reply on its talkgroup.
+    // A private call to us is answered with a private call back.
+    func replyOn(_ entry: DmrHeardEntry) {
+        if entry.dstId == settings.dmrId {
+            pickTalkgroup(entry.srcId, privateCall: true)
+        } else if scanning {
+            stopScan(to: .talkgroup(entry.dstId))
+        } else {
+            pickTalkgroup(entry.dstId, privateCall: false)
+        }
+    }
+
+    // MARK: DMR favourites
+
+    var currentDmrFavourite: DmrFavourite? {
+        settings.dmrFavourites.first { $0.id == settings.dmrTalkgroup && $0.private == settings.dmrPrivateCall }
+    }
+
+    func toggleDmrFavourite() {
+        let id = settings.dmrTalkgroup
+        guard id > 0 else { return }
+        if let current = currentDmrFavourite {
+            removeDmrFavourite(current)
+        } else {
+            settings.dmrFavourites.append(DmrFavourite(id: id, private: settings.dmrPrivateCall))
+        }
+    }
+
+    func removeDmrFavourite(_ favourite: DmrFavourite) {
+        if favourite.monitor { setMonitor(favourite, false) } // leaves the scan first
+        settings.dmrFavourites.removeAll { $0.id == favourite.id && $0.private == favourite.private }
+    }
+
+    func favouriteText(_ favourite: DmrFavourite) -> String {
+        if favourite.id == 4000 && dmr.talkgroupName(4000) == nil { return "4000 — Disconnect" }
+        return talkgroupText(favourite.id, privateCall: favourite.private)
+    }
 
     // MARK: Helpers
 

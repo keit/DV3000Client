@@ -25,6 +25,7 @@ let package = Package(
                 "third_party/serialDV/udpdatacontroller.cpp",
                 "src/vocoder_pipeline.cpp",
                 "src/dextra_client.cpp",
+                "src/dplus_client.cpp",
                 "src/dmr_rewind.cpp",
                 "src/dmr_client.cpp",
                 "src/dmr_voice.cpp",

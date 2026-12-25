@@ -8,6 +8,9 @@ struct Reflector: Identifiable, Hashable, Sendable {
     let host: String
     let country: String
     let comment: String
+    // A REF reflector or DPlus gateway, from the DPlus authentication
+    // server's list: linked over DPlus, and "All modules" can be picked.
+    var dplus = false
     var id: String { name }
 }
 
@@ -29,7 +32,7 @@ struct ReceivedHeader {
 
 // DV3KEvent::Kind (Swift doesn't import an enum nested in a C++ struct).
 private enum EventKind: Int32 {
-    case none = 0, log, rxHeader, rxMessage, txStart, txEnd, dmrHeader
+    case none = 0, log, rxHeader, rxMessage, txStart, txEnd, dmrHeader, linkLost
 }
 
 // One row of the DMR Last Heard: Time, Callsign, Talkgroup (Linux columns).
@@ -49,7 +52,15 @@ final class AppModel {
     let settings = AppSettings()
     let dmr = DmrDirectory()
 
-    private(set) var reflectors: [Reflector] = []
+    // XLX/XRF reflectors (DExtra), then REF reflectors and DPlus gateways.
+    private(set) var xlxReflectors: [Reflector] = []
+    private(set) var dplusReflectors: [Reflector] = []
+    var reflectors: [Reflector] {
+        let names = Set(xlxReflectors.map(\.name))
+        return xlxReflectors + dplusReflectors.filter { !names.contains($0.name) }
+    }
+    // A read-only DPlus login, or all modules: no transmitting.
+    private(set) var listenOnly = false
     private(set) var reflectorStatus = "Loading reflectors…"
 
     private(set) var linkState = LinkState.idle
@@ -132,19 +143,22 @@ final class AppModel {
 
     // MARK: Reflector list
 
-    private static var cacheURL: URL {
+    private static var cacheDir: URL {
         let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("DV3KClient", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("reflectors.tsv")
+        return dir
     }
+    private static var cacheURL: URL { cacheDir.appendingPathComponent("reflectors.tsv") }
+    private static var dplusCacheURL: URL { cacheDir.appendingPathComponent("dplus_hosts.tsv") }
 
     // Shows the cached list at once, then the live one when it arrives.
     func loadReflectors() {
         if let cached = try? String(contentsOf: Self.cacheURL, encoding: .utf8) {
-            reflectors = Self.parse(cached)
+            xlxReflectors = Self.parse(cached)
             reflectorStatus = "\(reflectors.count) reflectors (cached), refreshing…"
         }
+        loadDPlusList()
         // Inside DV3K Client.app it's in Contents/Resources (build-app.sh
         // puts it there; SwiftPM's Bundle.module can't find its bundle in an
         // app). Run straight from .build, it's in SwiftPM's resource bundle.
@@ -159,15 +173,50 @@ final class AppModel {
             }.value
             if error.isEmpty {
                 try? tsv.write(to: Self.cacheURL, atomically: true, encoding: .utf8)
-                reflectors = Self.parse(tsv)
+                xlxReflectors = Self.parse(tsv)
                 reflectorStatus = "\(reflectors.count) reflectors"
-            } else if reflectors.isEmpty {
-                reflectors = Self.parse(tsv) // the fallback entries
+            } else if xlxReflectors.isEmpty {
+                xlxReflectors = Self.parse(tsv) // the fallback entries
                 reflectorStatus = "\(error) -- showing \(reflectors.count) XRF reflectors"
             } else {
                 reflectorStatus = "\(reflectors.count) reflectors (cached; \(error))"
             }
         }
+    }
+
+    // The DPlus list (REF reflectors and gateways): cached, and fetched
+    // again once a day by logging in to the DPlus authentication server --
+    // which needs the callsign, so not before it's set (as on Linux).
+    // Every DPlus connect refreshes it too.
+    private func loadDPlusList() {
+        let url = Self.dplusCacheURL
+        if let cached = try? String(contentsOf: url, encoding: .utf8) { dplusReflectors = Self.parseDPlus(cached) }
+        let callsign = settings.callsign.uppercased()
+        let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        guard callsign.count >= 3, Date().timeIntervalSince(modified ?? .distantPast) > 24 * 60 * 60 else { return }
+        Task {
+            let (tsv, error) = await Task.detached {
+                var error = std.string()
+                let tsv = String(DV3KSession.fetchDPlusList(std.string(callsign), &error))
+                return (tsv, String(error))
+            }.value
+            if error.isEmpty, !tsv.isEmpty { applyDPlusList(tsv) } else { log("DPlus list: \(error)") }
+        }
+    }
+
+    private func applyDPlusList(_ tsv: String) {
+        try? tsv.write(to: Self.dplusCacheURL, atomically: true, encoding: .utf8)
+        dplusReflectors = Self.parseDPlus(tsv)
+    }
+
+    // "name\taddress" lines, as the Linux list shows them.
+    private static func parseDPlus(_ tsv: String) -> [Reflector] {
+        tsv.split(separator: "\n").compactMap { line -> Reflector? in
+            let f = line.split(separator: "\t").map(String.init)
+            guard f.count >= 2 else { return nil }
+            return Reflector(name: f[0], host: f[1], country: "",
+                             comment: f[0].hasPrefix("REF") ? "DPlus reflector" : "DPlus gateway", dplus: true)
+        }.sorted { $0.name < $1.name }
     }
 
     private static func parse(_ tsv: String) -> [Reflector] {
@@ -185,7 +234,9 @@ final class AppModel {
         guard linkState == .idle, !settings.thumbdvTarget.isEmpty else { return false }
         switch settings.mode {
         case .dstar:
-            return reflector(named: settings.reflector) != nil && !settings.module.isEmpty && settings.callsign.count >= 3
+            guard let target = reflector(named: settings.reflector), settings.callsign.count >= 3 else { return false }
+            // "All modules" is for DPlus only.
+            return !settings.module.isEmpty && (settings.module != "*" || target.dplus)
         case .dmr:
             return settings.configured(settings.dmrNetwork)
         }
@@ -241,32 +292,48 @@ final class AppModel {
         let input = findDevice(settings.inputDevice, .input)
         let channel = settings.inputChannel
 
+        let dplus = target.dplus
         linkState = .connecting
         linkedMode = .dstar
-        setStatus("Connecting to \(target.host)...")
+        setStatus("Connecting to \(dplus ? target.name : target.host)...")
         let box = SessionBox()
         self.box = box
         resetSessionState()
 
         Task {
             // Opening the ThumbDV and linking block for up to several seconds.
-            let error = await Task.detached { () -> String in
+            let (error, listenOnly, note, dplusList) = await Task.detached { () -> (String, Bool, String, String) in
                 var error = String(box.session.openThumbDV(std.string(thumbdv), false))
-                if !error.isEmpty { return error }
+                if !error.isEmpty { return (error, false, "", "") }
                 box.session.setTxMessage(std.string(message))
                 box.session.setSuffix(std.string(suffix))
-                error = String(box.session.connectDExtra(std.string(target.host), Self.cchar(module),
-                                                         std.string(callsign), Self.cchar(mySuffix)))
+                var listenOnly = false
+                var note = std.string()
+                if dplus {
+                    // The DPlus login suffix is the module suffix, as on Linux.
+                    let letter = mySuffix.isEmpty ? CChar(32) : Self.cchar(mySuffix)
+                    error = String(box.session.connectDPlus(std.string(target.host), std.string(target.name),
+                                                            Self.cchar(module), std.string(callsign), letter,
+                                                            &listenOnly, &note))
+                } else {
+                    error = String(box.session.connectDExtra(std.string(target.host), Self.cchar(module),
+                                                             std.string(callsign), Self.cchar(mySuffix)))
+                }
+                let list = dplus ? String(box.session.dplusList()) : ""
                 if !error.isEmpty { box.session.stop() }
-                return error
+                return (error, listenOnly, String(note), list)
             }.value
+            if !dplusList.isEmpty { applyDPlusList(dplusList) }
             guard startAudio(box, error: error, output: output, input: input, channel: channel) else { return }
             linkedReflector = target.name
             linkedModule = module
+            self.listenOnly = listenOnly
             header = ReceivedHeader()
             headerTime = nil
             linkState = .connected
-            connectedStatus = "Connected to \(target.name), module \(module)"
+            connectedStatus = module == "*" ? "Connected to \(target.name), all modules (listen only)"
+                                            : "Connected to \(target.name), module \(module)"
+            if !note.isEmpty { connectedStatus += " \u{2014} " + note }
             setStatus(connectedStatus)
             startPolling()
         }
@@ -337,6 +404,7 @@ final class AppModel {
         scanning = false
         scanSubscribed = []
         lastDmrCall = nil
+        listenOnly = false
     }
 
     // After the link is up (error empty): starts playback and capture.
@@ -436,7 +504,8 @@ final class AppModel {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH-mm-ss"
-        let what = linkedMode == .dmr ? "DMR \(linkedNetwork.name)" : "D-Star \(linkedReflector) \(linkedModule)"
+        let what = linkedMode == .dmr ? "DMR \(linkedNetwork.name)"
+            : "D-Star \(linkedReflector) \(linkedModule == "*" ? "all" : linkedModule)"
         let name = "\(formatter.string(from: Date())) \(what)"
             .replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
         let url = folder.appendingPathComponent(name + ".wav")
@@ -454,7 +523,7 @@ final class AppModel {
     // DMR also needs a target, and PTT is off while scanning (Linux).
     var canTransmit: Bool {
         guard linkState == .connected else { return false }
-        return linkedMode == .dstar || (!scanning && settings.dmrTalkgroup > 0)
+        return linkedMode == .dstar ? !listenOnly : (!scanning && settings.dmrTalkgroup > 0)
     }
 
     func setPtt(_ on: Bool) {
@@ -598,6 +667,13 @@ final class AppModel {
     }
 
     // Picks a favourite's reflector and module, as if chosen by hand.
+    // Picks a reflector; "All modules" goes back to "Select module..."
+    // for one that isn't DPlus (Linux does the same).
+    func pickReflector(_ name: String) {
+        settings.reflector = name
+        if settings.module == "*" && reflector(named: name)?.dplus != true { settings.module = "" }
+    }
+
     func selectFavourite(_ key: String) {
         guard linkState == .idle else { return }
         let parts = key.split(separator: " ")
@@ -617,8 +693,10 @@ final class AppModel {
             case .rxHeader:
                 let my = String(event.myCall), my2 = String(event.myCall2)
                 let callsign = my2.isEmpty ? my : "\(my)/\(my2)"
-                let entry = HeardEntry(start: Date(), callsign: callsign,
-                                       reflector: linkedReflector, module: linkedModule)
+                // A DPlus session gets every module's streams; each says which.
+                let module = String(event.module)
+                let entry = HeardEntry(start: Date(), callsign: callsign, reflector: linkedReflector,
+                                       module: module.isEmpty ? linkedModule : module)
                 lastHeard.insert(entry, at: 0)
                 if lastHeard.count > Self.maxLastHeard { lastHeard.removeLast(lastHeard.count - Self.maxLastHeard) }
                 receivingID = entry.id
@@ -643,6 +721,10 @@ final class AppModel {
                 if dmrHeard.count > Self.maxLastHeard { dmrHeard.removeLast(dmrHeard.count - Self.maxLastHeard) }
                 receivingID = entry.id
                 receivingStart = entry.start
+            case .linkLost:
+                // The server went silent: the session is over (Linux words).
+                let name = linkedMode == .dmr ? linkedServer : linkedReflector
+                disconnect(status: "Connection to \(name) lost.", error: true)
             case .txStart:
                 transmitting = true
             case .txEnd:

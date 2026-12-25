@@ -17,6 +17,7 @@
 #include "audio_gain.h"
 #include "auto_level.h"
 #include "dextra_client.h"
+#include "dplus_client.h"
 #include "dmr_client.h"
 #include "dmr_rewind.h"
 #include "http_get.h"
@@ -143,7 +144,8 @@ struct DV3KSession::Impl {
     // exist only there).
     std::unique_ptr<SerialDV::DVController> dv;
     std::unique_ptr<audio::VocoderPipeline> vocoder;
-    std::unique_ptr<dextra::DextraClient> client;
+    std::unique_ptr<dstar::DStarTransport> client; // DExtra or DPlus
+    std::string dplusList;
     std::unique_ptr<dmr::DmrTransport> dmrLink;
     dmr::rewind::RewindClient *rewind = nullptr;
     std::thread network;
@@ -295,6 +297,8 @@ struct DV3KSession::Impl {
     }
 
     void attachDmrSinks(dmr::DmrTransport &link);
+    void attachDStarSinks(dstar::DStarTransport &link, bool dplus);
+    void startDStar(std::unique_ptr<dstar::DStarTransport> link, const std::string &logLine);
     void startDmr(std::unique_ptr<dmr::DmrTransport> link, const std::string &logLine);
 
     void stop() {
@@ -347,6 +351,48 @@ void DV3KSession::setTxMessage(const std::string &message) { m_impl->txMessage =
 
 void DV3KSession::setSuffix(const std::string &suffix) { m_impl->suffix = suffix; }
 
+// The header and TX message sinks every D-Star client gets. A DPlus
+// session sees every module's streams, so its headers say which module.
+void DV3KSession::Impl::attachDStarSinks(dstar::DStarTransport &link, bool dplus) {
+    Impl *impl = this;
+    link.setTxMessage(txMessage);
+    link.setHeaderSink([impl, dplus](const dextra::DStarHeader &h) {
+        DV3KEvent event = Impl::headerEvent(DV3KEvent::RxHeader, h);
+        if (dplus) {
+            char module = dplus::streamModule(h);
+            event.module = module == ' ' ? "?" : std::string(1, module);
+        }
+        event.text = "RX " + event.myCall + (event.myCall2.empty() ? "" : "/" + event.myCall2) + "  UR " +
+                     event.urCall + "  RPT1 " + event.rpt1 + "  RPT2 " + event.rpt2;
+        impl->post(std::move(event));
+    });
+    link.setTxMessageSink([impl](const dextra::DStarHeader &h, const std::string &message) {
+        DV3KEvent event = Impl::headerEvent(DV3KEvent::RxMessage, h);
+        event.message = message;
+        event.text = "   " + event.myCall + " TX message: \"" + message + "\"";
+        impl->post(std::move(event));
+    });
+}
+
+// Once linked: transmissions frame by frame, and the network and transmit
+// threads. run() returning by itself means the link is gone (a server that
+// went silent): LinkLost tells the front end to disconnect, as on Linux.
+void DV3KSession::Impl::startDStar(std::unique_ptr<dstar::DStarTransport> link, const std::string &logLine) {
+    Impl *impl = this;
+    client = std::move(link);
+    auto streamId = std::make_shared<uint16_t>(0);
+    txBegin = [impl, streamId] { *streamId = impl->client->beginLiveTx(); };
+    txFrame = [impl, streamId](const uint8_t *ambe) { impl->client->sendLiveTxFrame(*streamId, ambe); };
+    txEnd = [impl, streamId] { impl->client->endLiveTx(*streamId); };
+    running = true;
+    network = std::thread([impl]() {
+        impl->client->run();
+        if (impl->running) impl->post("Link lost", DV3KEvent::LinkLost);
+    });
+    transmitter = std::thread([impl]() { impl->transmitLoop(); });
+    post(logLine);
+}
+
 std::string DV3KSession::connectDExtra(const std::string &host, char module, const std::string &callsign, char myModule) {
     Impl &s = *m_impl;
     if (!s.vocoder) return "ThumbDV is not open";
@@ -358,35 +404,87 @@ std::string DV3KSession::connectDExtra(const std::string &host, char module, con
         nullptr);
     client->setVocoder(s.vocoder.get());
     client->setIdentity(callsign, myModule, s.suffix);
-    client->setTxMessage(s.txMessage);
-    client->setHeaderSink([impl](const dextra::DStarHeader &h) {
-        DV3KEvent event = Impl::headerEvent(DV3KEvent::RxHeader, h);
-        event.text = "RX " + event.myCall + (event.myCall2.empty() ? "" : "/" + event.myCall2) + "  UR " +
-                     event.urCall + "  RPT1 " + event.rpt1 + "  RPT2 " + event.rpt2;
-        impl->post(std::move(event));
-    });
-    client->setTxMessageSink([impl](const dextra::DStarHeader &h, const std::string &message) {
-        DV3KEvent event = Impl::headerEvent(DV3KEvent::RxMessage, h);
-        event.message = message;
-        event.text = "   " + event.myCall + " TX message: \"" + message + "\"";
-        impl->post(std::move(event));
-    });
+    s.attachDStarSinks(*client, false);
 
     dextra::g_running = 1;
     s.lastReceive = 0;
     if (!client->open(host, module)) return "Failed to open network socket to " + host;
     if (!client->link()) return "Reflector did not accept the connection (NAK or timeout)";
-
-    s.client = std::move(client);
-    auto streamId = std::make_shared<uint16_t>(0);
-    s.txBegin = [impl, streamId] { *streamId = impl->client->beginLiveTx(); };
-    s.txFrame = [impl, streamId](const uint8_t *ambe) { impl->client->sendLiveTxFrame(*streamId, ambe); };
-    s.txEnd = [impl, streamId] { impl->client->endLiveTx(*streamId); };
-    s.running = true;
-    s.network = std::thread([impl]() { impl->client->run(); });
-    s.transmitter = std::thread([impl]() { impl->transmitLoop(); });
-    s.post(std::string("Linked to ") + host + " module " + module);
+    s.startDStar(std::move(client), std::string("Linked to ") + host + " module " + module);
     return {};
+}
+
+namespace {
+std::string listText(const std::vector<dplus::GatewayEntry> &list) {
+    std::string out;
+    for (const auto &g : list) out += g.name + '\t' + g.address + '\n';
+    return out;
+}
+} // namespace
+
+std::string DV3KSession::connectDPlus(const std::string &host, const std::string &name, char module,
+                                      const std::string &callsign, char suffix, bool &listenOnly, std::string &note) {
+    Impl &s = *m_impl;
+    listenOnly = module == '*';
+    note.clear();
+    if (!s.vocoder) return "ThumbDV is not open";
+    Impl *impl = m_impl.get();
+
+    // Reflectors and gateways only accept callsigns the authentication
+    // server has vouched for; its reply is the current list, so the
+    // address comes from there when it's listed.
+    std::vector<dplus::GatewayEntry> list;
+    std::string authError;
+    if (!dplus::authenticate(callsign, &list, authError))
+        return "Couldn't log in to the DPlus authentication server: " + authError;
+    s.dplusList = listText(list);
+    std::string address = host;
+    for (const auto &g : list)
+        if (g.name == name) address = g.address;
+
+    std::string login = callsign + (suffix == ' ' ? "" : std::string(" ") + suffix);
+    auto client = std::make_unique<dplus::DPlusClient>();
+    client->setIdentity(callsign, suffix, s.suffix);
+    client->setTarget(name, module);
+    client->setLiveRx(s.vocoder.get(), [impl](const short *pcm) { impl->receive(pcm); });
+    s.attachDStarSinks(*client, true);
+
+    dextra::g_running = 1;
+    s.lastReceive = 0;
+    if (!client->open(address)) return "Failed to open network socket to " + address;
+    switch (client->link()) {
+    case dplus::LinkResult::Accepted:
+        break;
+    case dplus::LinkResult::ReadOnly:
+        note = "listen only: " + login + " isn't one of " + callsign +
+               "'s registered D-Star terminals (module suffix in Settings)";
+        listenOnly = true;
+        break;
+    case dplus::LinkResult::Refused:
+        if (client->loginReply() == "BUSY")
+            return name + " says " + login + " is already connected. Each name gets one login: turn off whatever " +
+                   "else is linked as " + login + " (a radio's Repeater Monitor or Terminal Mode, a hotspot), or " +
+                   "pick a different module suffix in Settings.";
+        return name + " refused the login as " + login + " (" + client->loginReply() + "). Is " + callsign +
+               " registered for D-Star?";
+    case dplus::LinkResult::NoAnswer:
+        return "No answer from " + name + " (" + address + ")";
+    }
+    s.startDStar(std::move(client), "Linked to " + name + " (DPlus) as " + login +
+                                        (module == '*' ? ", all modules" : std::string(", module ") + module));
+    return {};
+}
+
+std::string DV3KSession::dplusList() const { return m_impl->dplusList; }
+
+std::string DV3KSession::fetchDPlusList(const std::string &callsign, std::string &error) {
+    std::vector<dplus::GatewayEntry> list;
+    error.clear();
+    if (!dplus::authenticate(callsign, &list, error)) {
+        if (error.empty()) error = "DPlus authentication failed";
+        return {};
+    }
+    return listText(list);
 }
 
 namespace {
@@ -448,7 +546,7 @@ void DV3KSession::Impl::startDmr(std::unique_ptr<dmr::DmrTransport> link, const 
     impl->running = true;
     impl->network = std::thread([impl]() {
         impl->dmrLink->run();
-        if (impl->running) impl->post("dmr: the master stopped answering");
+        if (impl->running) impl->post("dmr: the master stopped answering", DV3KEvent::LinkLost);
     });
     impl->transmitter = std::thread([impl]() { impl->transmitLoop(); });
     impl->post(logLine);

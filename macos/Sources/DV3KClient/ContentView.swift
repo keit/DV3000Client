@@ -130,11 +130,18 @@ struct DStarControls: View {
                 HStack(spacing: 6) {
                     Picker("Target module:", selection: $settings.module) {
                         Text("Select module...").tag("")
+                        // Every module's traffic, like a radio's Repeater
+                        // Monitor: REF reflectors and DPlus gateways only.
+                        if model.reflector(named: settings.reflector)?.dplus == true || settings.module == "*" {
+                            Text("All modules").tag("*")
+                        }
                         Divider()
                         ForEach(AppModel.modules, id: \.self) { Text($0).tag($0) }
                     }
                     .labelsHidden()
                     .disabled(!idle)
+                    .help(settings.module == "*"
+                        ? "REF reflectors and DPlus gateways only: listen to every module (no transmitting)" : "")
                     FavouriteStar(on: model.currentIsFavourite,
                                   enabled: !settings.reflector.isEmpty && !settings.module.isEmpty) {
                         model.toggleFavourite()
@@ -275,7 +282,7 @@ struct FavouritesList: View {
     static func text(_ key: String) -> String {
         let parts = key.split(separator: " ")
         guard parts.count == 2 else { return key }
-        return "\(parts[0]) \u{2013} module \(parts[1])"
+        return parts[1] == "*" ? "\(parts[0]) \u{2013} all modules" : "\(parts[0]) \u{2013} module \(parts[1])"
     }
 }
 
@@ -463,7 +470,7 @@ struct ReflectorPicker: View {
         SearchPicker(
             selection: name,
             placeholder: "Select reflector...",
-            searchPrompt: "Search reflectors (e.g. 123, XLX123, XRF587)...",
+            searchPrompt: "Search reflectors and gateways (e.g. 123, XLX123, XRF587, REF001, ZL2VH)...",
             help: current.map { [$0.country, $0.comment].filter { !$0.isEmpty }.joined(separator: " — ") } ?? "",
             rows: { query in
                 reflectorMatches(model.reflectors, query).map {
@@ -474,7 +481,7 @@ struct ReflectorPicker: View {
             footer: { query, count in
                 query.isEmpty ? model.reflectorStatus : "\(count) of \(model.reflectors.count) reflectors"
             },
-            onPick: { model.settings.reflector = $0.id })
+            onPick: { model.pickReflector($0.id) })
     }
 }
 
@@ -742,9 +749,11 @@ struct DisplayPanel: View {
 
     private var linkText: String {
         let s = model.settings
-        if model.linkState == .connected { return "\(model.linkedReflector)  module \(model.linkedModule)" }
-        if s.reflector.isEmpty { return "—" }
-        return s.module.isEmpty ? s.reflector : "\(s.reflector)  module \(s.module)"
+        let (name, module) = model.linkState == .connected ? (model.linkedReflector, model.linkedModule)
+                                                           : (s.reflector, s.module)
+        if name.isEmpty { return "—" }
+        if module.isEmpty { return name }
+        return module == "*" ? "\(name)  all modules" : "\(name)  module \(module)"
     }
 
     private var headerTimeText: String {

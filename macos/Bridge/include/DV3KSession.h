@@ -17,12 +17,15 @@
 // What nextEvent() hands the front end. text is always a ready-made log
 // line; the rest is filled in for the kinds that carry it.
 struct DV3KEvent {
-    enum Kind { None = 0, Log, RxHeader, RxMessage, TxStart, TxEnd, DmrHeader };
+    enum Kind { None = 0, Log, RxHeader, RxMessage, TxStart, TxEnd, DmrHeader, LinkLost };
     int kind = None;
     std::string text;
     // RxHeader and RxMessage: the transmission's header fields, trimmed.
     std::string myCall, myCall2, urCall, rpt1, rpt2;
     std::string message; // RxMessage: the station's TX message
+    // RxHeader on DPlus, which sends every module's streams: the stream's
+    // module letter ("?" if it doesn't say). Empty on DExtra.
+    std::string module;
     double seconds = 0;  // TxEnd: how long we transmitted
     double peakDb = -120; // TxEnd: the loudest sample sent, dBFS
     // DmrHeader: a received DMR call's source DMR ID and destination
@@ -79,6 +82,24 @@ public:
     // Where the next DMR transmission goes: a talkgroup, or a DMR ID for a
     // private call. Read once at each PTT press.
     void setTalkgroup(unsigned id, bool privateCall);
+
+    // Links to a DPlus REF reflector or gateway (e.g. "REF001", "ZL2VH"),
+    // as the Linux D-Star tab does: logs callsign in to the DPlus
+    // authentication server, then logs in as "CALLSIGN suffix". module '*'
+    // plays every module, listen only. host is the address the list gave
+    // (the server's fresh list overrides it). listenOnly comes back true
+    // when transmitting isn't possible (all modules, or a read-only login
+    // for a suffix that isn't a registered terminal), with note saying
+    // why. Returns an error, or "".
+    std::string connectDPlus(const std::string &host, const std::string &name, char module,
+                             const std::string &callsign, char suffix, bool &listenOnly, std::string &note);
+
+    // The DPlus list from the last authentication ("name\taddress" lines).
+    std::string dplusList() const;
+
+    // Logs callsign in to the DPlus authentication server for its list of
+    // REF reflectors and gateways ("name\taddress" lines). Blocks.
+    static std::string fetchDPlusList(const std::string &callsign, std::string &error);
 
     // Unlinks and closes everything. Safe to call more than once.
     void stop();

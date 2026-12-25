@@ -52,6 +52,15 @@ struct DV3KClientApp: App {
                     try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                     NSWorkspace.shared.open(folder)
                 }
+                Divider()
+                // The user's own reflector entries (README: "Your own
+                // reflector entries"), in the Linux files' formats.
+                Button("Open Local Reflectors Folder") {
+                    let folder = AppModel.localListsFolder
+                    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    NSWorkspace.shared.open(folder)
+                }
+                Button("Reload Local Reflectors") { model.reloadLocalReflectors() }
             }
         }
 

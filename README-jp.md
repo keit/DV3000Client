@@ -409,6 +409,15 @@ YSF リフレクターも同様に、`~/.config/DV3000Client/ysf_reflectors.txt`
 99999;MY-YSF;自宅;192.168.1.60;42000;
 ```
 
+既存のエントリーを元にする場合は、アプリがキャッシュしているディレクトリからコピーできます:
+`~/.config/DV3000Client/cache/reflectors.cache`(XML。`<reflector>` ブロックごとコピー)と
+`cache/ysf_hosts.cache`(1 行ずつコピー)。コピー先は上記のファイルです。キャッシュ自体を
+編集しても、次の更新で上書きされます。macOS 版では、この 2 つのファイルを
+`~/Library/Application Support/DV3K Client/` に置きます(**File > Open Local Reflectors
+Folder** で開けます。**File > Reload Local Reflectors** で再起動せずに読み直せます)。
+キャッシュは `~/Library/Caches/DV3KClient/xlx_reflectors.xml` と `ysf_hosts.txt` です。
+自分で書く YSF のファイル名は `ysf_reflectors.txt` のままなので注意してください。
+
 Speaker 欄の **Record** ボタンで、受信音声を WAV ファイルとして `~/Music/DV3K Client/` に
 保存できます。ファイル名は日時と接続先です(**File > Open Recordings Folder** で開けます)。
 自分の送信音声は含まれません。

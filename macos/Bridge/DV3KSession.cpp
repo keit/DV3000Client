@@ -784,10 +784,40 @@ double DV3KSession::msSinceReceive() const {
     return std::chrono::duration<double, std::milli>(elapsed).count();
 }
 
-std::string DV3KSession::fetchReflectors(const std::string &fallbackHosts, std::string &error) {
-    std::vector<xlx::ReflectorInfo> live, fallback;
+namespace {
+// Tab-separated lines: a field can't hold tabs or newlines.
+std::string cleanField(std::string field) {
+    std::replace(field.begin(), field.end(), '\t', ' ');
+    std::replace(field.begin(), field.end(), '\n', ' ');
+    std::replace(field.begin(), field.end(), '\r', ' ');
+    return field;
+}
+
+std::string reflectorLines(const std::vector<xlx::ReflectorInfo> &list) {
+    std::string out;
+    for (const auto &r : list)
+        out += cleanField(r.name) + '\t' + cleanField(r.host) + '\t' + cleanField(r.country) + '\t' +
+               cleanField(r.comment) + '\n';
+    return out;
+}
+} // namespace
+
+std::string DV3KSession::fetchReflectorsXml(std::string &error) {
+    std::string body;
     error.clear();
-    if (!xlx::fetchReflectorList(live, error) && error.empty()) error = "Cannot fetch the XLX reflector list";
+    if (!xlx::fetchReflectorListRaw(body, error)) {
+        if (error.empty()) error = "Cannot fetch the XLX reflector list";
+        return {};
+    }
+    if (xlx::parseReflectorList(body).empty()) {
+        error = "no reflectors in the list from xlxapi.rlx.lu";
+        return {};
+    }
+    return body;
+}
+
+std::string DV3KSession::parseReflectorsXml(const std::string &xml, const std::string &fallbackHosts) {
+    std::vector<xlx::ReflectorInfo> live = xlx::parseReflectorList(xml), fallback;
     std::istringstream in(fallbackHosts);
     xlx::loadStaticFallback(in, fallback);
 
@@ -799,17 +829,7 @@ std::string DV3KSession::fetchReflectors(const std::string &fallbackHosts, std::
         if (!listed) all.push_back(f);
     }
     std::sort(all.begin(), all.end(), [](const auto &a, const auto &b) { return a.name < b.name; });
-
-    auto clean = [](std::string field) {
-        std::replace(field.begin(), field.end(), '\t', ' ');
-        std::replace(field.begin(), field.end(), '\n', ' ');
-        return field;
-    };
-    std::string out;
-    for (const auto &r : all) {
-        out += clean(r.name) + '\t' + clean(r.host) + '\t' + clean(r.country) + '\t' + clean(r.comment) + '\n';
-    }
-    return out;
+    return reflectorLines(all);
 }
 
 double DV3KSession::decodeRoundTripMs() const {

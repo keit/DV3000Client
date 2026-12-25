@@ -419,6 +419,17 @@ number, name, description, address (or host name) and port, each followed by
 99999;MY-YSF;at home;192.168.1.60;42000;
 ```
 
+To start from an existing entry, copy it from the downloaded directories
+the app caches: `~/.config/DV3000Client/cache/reflectors.cache` (XML; copy a
+whole `<reflector>` block) and `cache/ysf_hosts.cache` (copy a line). Copy
+into the files above -- edits to the cache itself are overwritten at the
+next refresh. In the macOS app, the two files go in
+`~/Library/Application Support/DV3K Client/` (**File > Open Local Reflectors
+Folder**; **File > Reload Local Reflectors** picks up changes without a
+restart), and the caches are `~/Library/Caches/DV3KClient/xlx_reflectors.xml`
+and `ysf_hosts.txt` -- note the YSF file you write is still named
+`ysf_reflectors.txt`.
+
 The **Record** button in the Speaker box saves what you hear as WAV files in
 `~/Music/DV3K Client/`, named by date, time and what you're connected to
 (**File > Open Recordings Folder** opens it). Your own transmissions aren't

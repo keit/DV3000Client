@@ -18,10 +18,39 @@ struct YsfReflector: Identifiable, Hashable, Sendable {
 @MainActor
 @Observable
 final class YsfDirectory {
+    // The directory, and the user's own ysf_reflectors.txt entries, which
+    // replace the directory's of the same name and add any others (Linux).
+    // The merged list is kept, not computed: views read it on every redraw.
+    private var directory: [YsfReflector] = [] { didSet { merge() } }
+    private var local: [YsfReflector] = [] { didSet { merge() } }
     private(set) var reflectors: [YsfReflector] = []
+
+    private func merge() {
+        let names = Set(local.map { $0.name.uppercased() })
+        reflectors = (local + directory.filter { !names.contains($0.name.uppercased()) }).sorted { $0.name < $1.name }
+    }
     private(set) var status = "Loading YSF reflectors…"
 
-    init() { load() }
+    init() {
+        loadLocal()
+        load()
+    }
+
+    // Read at launch, and again from File › Reload Local Reflectors.
+    func loadLocal() {
+        let url = AppModel.localListsFolder.appendingPathComponent("ysf_reflectors.txt")
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            local = []
+            return
+        }
+        local = Self.parse(text).map {
+            YsfReflector(number: $0.number, name: $0.name,
+                         description: $0.description.isEmpty ? "(ysf_reflectors.txt)"
+                                                             : "\($0.description) (ysf_reflectors.txt)",
+                         host: $0.host, port: $0.port)
+        }
+        fputs("ysf reflectors: \(local.count) from \(url.path)\n", stderr)
+    }
 
     func reflector(named name: String) -> YsfReflector? { reflectors.first { $0.name == name } }
 
@@ -35,7 +64,7 @@ final class YsfDirectory {
     private func load() {
         let url = Self.cacheURL
         if let cached = try? String(contentsOf: url, encoding: .utf8) {
-            reflectors = Self.parse(cached)
+            directory = Self.parse(cached)
             status = "\(reflectors.count) YSF reflectors"
         }
         let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
@@ -49,9 +78,9 @@ final class YsfDirectory {
             let list = Self.parse(text)
             if error.isEmpty, !list.isEmpty {
                 try? text.write(to: url, atomically: true, encoding: .utf8)
-                reflectors = list
-                status = "\(list.count) YSF reflectors"
-            } else if reflectors.isEmpty {
+                directory = list
+                status = "\(reflectors.count) YSF reflectors"
+            } else if directory.isEmpty {
                 status = "Reflector list: \(error)"
             } else {
                 status = "\(reflectors.count) YSF reflectors (cached; \(error))"

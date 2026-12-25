@@ -175,13 +175,17 @@ public:
     // transmission as over once this passes a few hundred ms.
     double msSinceReceive() const;
 
-    // The XLX/XRF reflector directory: the live list from xlxapi.rlx.lu
-    // plus fallbackHosts (DExtra_Hosts.txt's contents) for XRF reflectors
-    // it doesn't list. One reflector per line: name, host, country,
-    // comment, separated by tabs, sorted by name. Blocks on the network
-    // (up to a few seconds); on failure, error is set and the result holds
-    // only the fallback entries.
-    static std::string fetchReflectors(const std::string &fallbackHosts, std::string &error);
+    // The XLX/XRF reflector directory from xlxapi.rlx.lu, as the XML it
+    // sends (what the app caches, as the Linux app does). Blocks on the
+    // network (up to a few seconds); on failure, or a reply with no
+    // reflectors in it, error is set and the result is empty.
+    static std::string fetchReflectorsXml(std::string &error);
+
+    // Reflectors in the directory's XML format (its reply, or a local
+    // reflectors.xml) plus fallbackHosts (DExtra_Hosts.txt's contents, or
+    // "") for XRF reflectors it doesn't list. One reflector per line: name,
+    // host, country, comment, separated by tabs, sorted by name.
+    static std::string parseReflectorsXml(const std::string &xml, const std::string &fallbackHosts);
 
     // The ThumbDV's recent round trips in milliseconds (0 when idle).
     double decodeRoundTripMs() const;

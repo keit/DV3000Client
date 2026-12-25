@@ -78,11 +78,20 @@ final class AppModel {
     let ysf = YsfDirectory()
 
     // XLX/XRF reflectors (DExtra), then REF reflectors and DPlus gateways.
-    private(set) var xlxReflectors: [Reflector] = []
-    private(set) var dplusReflectors: [Reflector] = []
-    var reflectors: [Reflector] {
-        let names = Set(xlxReflectors.map(\.name))
-        return xlxReflectors + dplusReflectors.filter { !names.contains($0.name) }
+    // The user's own reflectors.xml entries replace the directory's of the
+    // same name and add any others, as on Linux.
+    // The merged list is kept, not computed: views read it on every redraw.
+    private(set) var xlxReflectors: [Reflector] = [] { didSet { mergeReflectors() } }
+    private(set) var dplusReflectors: [Reflector] = [] { didSet { mergeReflectors() } }
+    private(set) var localReflectors: [Reflector] = [] { didSet { mergeReflectors() } }
+    private(set) var reflectors: [Reflector] = []
+
+    private func mergeReflectors() {
+        let local = Set(localReflectors.map { $0.name.uppercased() })
+        let dextra = (localReflectors + xlxReflectors.filter { !local.contains($0.name.uppercased()) })
+            .sorted { $0.name < $1.name }
+        let names = Set(dextra.map(\.name))
+        reflectors = dextra + dplusReflectors.filter { !names.contains($0.name) }
     }
     // A read-only DPlus login, or all modules: no transmitting.
     private(set) var listenOnly = false
@@ -161,6 +170,7 @@ final class AppModel {
 
     init() {
         dmr.network = settings.dmrNetwork
+        loadLocalReflectors()
         loadReflectors()
     }
 
@@ -178,34 +188,70 @@ final class AppModel {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
-    private static var cacheURL: URL { cacheDir.appendingPathComponent("reflectors.tsv") }
+    // The directory's XML as it came, as the Linux app caches it -- also a
+    // ready example for reflectors.xml. (Earlier builds kept parsed TSV.)
+    private static var cacheURL: URL { cacheDir.appendingPathComponent("xlx_reflectors.xml") }
+    private static var oldCacheURL: URL { cacheDir.appendingPathComponent("reflectors.tsv") }
     private static var dplusCacheURL: URL { cacheDir.appendingPathComponent("dplus_hosts.tsv") }
+
+    // MARK: Local reflector files
+
+    // Where the user's own reflector entries live, as ~/.config/DV3000Client
+    // does on Linux: reflectors.xml (XLX/XRF, the directory's XML format)
+    // and ysf_reflectors.txt (YSF, YSF_Hosts.txt's format).
+    static var localListsFolder: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("DV3K Client", isDirectory: true)
+    }
+
+    // Read at launch, and again from File › Reload Local Reflectors.
+    func loadLocalReflectors() {
+        let url = Self.localListsFolder.appendingPathComponent("reflectors.xml")
+        guard let xml = try? String(contentsOf: url, encoding: .utf8) else {
+            localReflectors = []
+            return
+        }
+        localReflectors = Self.parse(String(DV3KSession.parseReflectorsXml(std.string(xml), std.string()))).map {
+            Reflector(name: $0.name, host: $0.host, country: $0.country,
+                      comment: $0.comment.isEmpty ? "(reflectors.xml)" : "\($0.comment) (reflectors.xml)")
+        }
+        log("reflectors: \(localReflectors.count) from \(url.path)")
+    }
+
+    func reloadLocalReflectors() {
+        loadLocalReflectors()
+        ysf.loadLocal()
+    }
 
     // Shows the cached list at once, then the live one when it arrives.
     func loadReflectors() {
-        if let cached = try? String(contentsOf: Self.cacheURL, encoding: .utf8) {
-            xlxReflectors = Self.parse(cached)
-            reflectorStatus = "\(reflectors.count) reflectors (cached), refreshing…"
-        }
-        loadDPlusList()
+        try? FileManager.default.removeItem(at: Self.oldCacheURL)
         // Inside DV3K Client.app it's in Contents/Resources (build-app.sh
         // puts it there; SwiftPM's Bundle.module can't find its bundle in an
         // app). Run straight from .build, it's in SwiftPM's resource bundle.
         let hostsURL = Bundle.main.url(forResource: "DExtra_Hosts", withExtension: "txt")
             ?? Bundle.module.url(forResource: "DExtra_Hosts", withExtension: "txt")
         let hosts = hostsURL.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
+        // The live list (cached or fresh) plus DExtra_Hosts.txt's XRF
+        // reflectors it doesn't list.
+        let parse = { (xml: String) in Self.parse(String(DV3KSession.parseReflectorsXml(std.string(xml), std.string(hosts)))) }
+        if let cached = try? String(contentsOf: Self.cacheURL, encoding: .utf8) {
+            xlxReflectors = parse(cached)
+            reflectorStatus = "\(reflectors.count) reflectors (cached), refreshing…"
+        }
+        loadDPlusList()
         Task {
-            let (tsv, error) = await Task.detached {
+            let (xml, error) = await Task.detached {
                 var error = std.string()
-                let tsv = String(DV3KSession.fetchReflectors(std.string(hosts), &error))
-                return (tsv, String(error))
+                let xml = String(DV3KSession.fetchReflectorsXml(&error))
+                return (xml, String(error))
             }.value
             if error.isEmpty {
-                try? tsv.write(to: Self.cacheURL, atomically: true, encoding: .utf8)
-                xlxReflectors = Self.parse(tsv)
+                try? xml.write(to: Self.cacheURL, atomically: true, encoding: .utf8)
+                xlxReflectors = parse(xml)
                 reflectorStatus = "\(reflectors.count) reflectors"
             } else if xlxReflectors.isEmpty {
-                xlxReflectors = Self.parse(tsv) // the fallback entries
+                xlxReflectors = parse("") // the fallback entries
                 reflectorStatus = "\(error) -- showing \(reflectors.count) XRF reflectors"
             } else {
                 reflectorStatus = "\(reflectors.count) reflectors (cached; \(error))"

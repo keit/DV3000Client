@@ -27,13 +27,29 @@ struct BrandMeisterMaster: Hashable, Sendable {
 @MainActor
 @Observable
 final class DmrDirectory {
-    private(set) var talkgroups: [Talkgroup] = DmrDirectory.fallback
-    private(set) var masters: [BrandMeisterMaster] = []
+    // Which network's talkgroups the lookups use (the DMR mode's network):
+    // talkgroup numbers mean different things on each.
+    var network = AppSettings.DmrNetwork.brandmeister
+
+    private var lists: [AppSettings.DmrNetwork: [Talkgroup]] = [
+        .brandmeister: DmrDirectory.fallback, .tgif: DmrDirectory.tgifFallback,
+    ]
     // Observed, so favourites and Last Heard drawn before a list loads
     // pick up the names when it does.
-    private var talkgroupNames: [Int: String] = [:]
+    private var names: [AppSettings.DmrNetwork: [Int: String]] = [:]
+    private var statuses: [AppSettings.DmrNetwork: String] = [:]
+    private(set) var masters: [BrandMeisterMaster] = []
     private var callsigns: [Int: String] = [:]
-    private(set) var talkgroupStatus = ""
+
+    var talkgroups: [Talkgroup] { lists[network] ?? [] }
+    var talkgroupStatus: String { statuses[network] ?? "" }
+    private var talkgroupNames: [Int: String] { names[network] ?? [:] }
+
+    // TGIF's Parrot numbers aren't in its list (Linux fallback).
+    private static let tgifFallback: [Talkgroup] = [
+        .init(id: 9990, name: "Parrot (echo test)"), .init(id: 31000, name: "Parrot (echo test)"),
+        .init(id: 31665, name: "TGIF The Mothership"),
+    ]
 
     // Enough to search before the first fetch lands, as on Linux.
     private static let fallback: [Talkgroup] = [
@@ -46,8 +62,13 @@ final class DmrDirectory {
     private static let oneDay: TimeInterval = 24 * 60 * 60
 
     init() {
-        talkgroupNames = Dictionary(talkgroups.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
+        for (network, list) in lists { setList(list, for: network) }
         load()
+    }
+
+    private func setList(_ list: [Talkgroup], for network: AppSettings.DmrNetwork) {
+        lists[network] = list
+        names[network] = Dictionary(list.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
     }
 
     func talkgroupName(_ id: Int) -> String? { talkgroupNames[id] }
@@ -70,10 +91,22 @@ final class DmrDirectory {
         Task {
             if let body = await Self.cachedOrFetched("talkgroups.json", "api.brandmeister.network", "/v2/talkgroup"),
                let list = Self.parseTalkgroups(body), !list.isEmpty {
-                talkgroups = list
-                talkgroupNames = Dictionary(list.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
+                setList(list, for: .brandmeister)
             } else {
-                talkgroupStatus = "Talkgroup list unavailable (showing built-in list only)"
+                statuses[.brandmeister] = "Talkgroup list unavailable (showing built-in list only)"
+            }
+        }
+        Task {
+            // HTTPS (its HTTP just redirects there), so URLSession, not httpGet.
+            if let body = await Self.cachedOrFetched("talkgroups_tgif.json",
+                                                     https: URL(string: "https://api.tgif.network/dmr/talkgroups/json")!),
+               let list = Self.parseTgifTalkgroups(body), !list.isEmpty {
+                // Its list leaves out the Parrot numbers.
+                let listed = Set(list.map(\.id))
+                setList((list + Self.tgifFallback.filter { !listed.contains($0.id) }).sorted { $0.id < $1.id },
+                        for: .tgif)
+            } else {
+                statuses[.tgif] = "Talkgroup list unavailable (showing built-in list only)"
             }
         }
         Task {
@@ -117,6 +150,38 @@ final class DmrDirectory {
         }
         try? body.write(to: url, options: .atomic)
         return body
+    }
+
+    // The same, for an HTTPS directory.
+    private static func cachedOrFetched(_ name: String, https url: URL) async -> Data? {
+        let file = cacheDir.appendingPathComponent(name)
+        let cached = try? Data(contentsOf: file)
+        if let cached,
+           let modified = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+           Date().timeIntervalSince(modified) < oneDay {
+            return cached
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        do {
+            let (body, response) = try await URLSession.shared.data(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200, !body.isEmpty else { return cached }
+            try? body.write(to: file, options: .atomic)
+            return body
+        } catch {
+            fputs("dmr directory: \(url): \(error.localizedDescription)\n", stderr)
+            return cached
+        }
+    }
+
+    // [{"id":"31665","name":"TGIF The Mothership",...}, ...] -- the id is a string.
+    nonisolated private static func parseTgifTalkgroups(_ body: Data) -> [Talkgroup]? {
+        guard let array = try? JSONSerialization.jsonObject(with: body) as? [[String: Any]] else { return nil }
+        return array.compactMap { o in
+            guard let id = (o["id"] as? String).flatMap(Int.init) ?? o["id"] as? Int,
+                  let name = o["name"] as? String else { return nil }
+            return Talkgroup(id: id, name: name)
+        }.sorted { $0.id < $1.id }
     }
 
     // {"91":"World-wide", ...}

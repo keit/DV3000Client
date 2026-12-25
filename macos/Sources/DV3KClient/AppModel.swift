@@ -65,6 +65,7 @@ final class AppModel {
     // to it until Disconnect.
     private(set) var linkedMode = AppSettings.Mode.dstar
     private(set) var linkedServer = ""
+    private(set) var linkedNetwork = AppSettings.DmrNetwork.brandmeister
     private(set) var transmitting = false
     private(set) var ptt = false
     // The row of the transmission being received (in lastHeard or
@@ -119,6 +120,7 @@ final class AppModel {
     private static let noAudioTimeout = 3.0
 
     init() {
+        dmr.network = settings.dmrNetwork
         loadReflectors()
     }
 
@@ -185,8 +187,30 @@ final class AppModel {
         case .dstar:
             return reflector(named: settings.reflector) != nil && !settings.module.isEmpty && settings.callsign.count >= 3
         case .dmr:
-            return settings.brandMeisterConfigured
+            return settings.configured(settings.dmrNetwork)
         }
+    }
+
+    // The DMR network in use: the live session's, else the chosen one.
+    var dmrNetwork: AppSettings.DmrNetwork { linkState == .idle ? settings.dmrNetwork : linkedNetwork }
+    // Subscriptions, Scan and private calls are BrandMeister-only (Linux):
+    // TGIF relays the talkgroup last transmitted to, and has no private calls.
+    var isBrandMeister: Bool { dmrNetwork == .brandmeister }
+
+    // Picks the network for the DMR mode (and its talkgroup list and
+    // favourites); falls back to one that's set up, as Linux's combo does.
+    func setDmrNetwork(_ network: AppSettings.DmrNetwork) {
+        guard linkState == .idle else { return }
+        settings.dmrNetwork = network
+        dmr.network = network
+        if network == .tgif { settings.dmrPrivateCall = false }
+        lastDmrCall = nil
+    }
+
+    func normaliseDmrNetwork() {
+        let configured = settings.configuredNetworks
+        if !configured.contains(settings.dmrNetwork), let first = configured.first { setDmrNetwork(first) }
+        dmr.network = settings.dmrNetwork
     }
 
     // Why Connect is greyed out, for its tooltip.
@@ -197,7 +221,7 @@ final class AppModel {
         case .dstar:
             return settings.callsign.count < 3 ? "Set your callsign in Settings first" : ""
         case .dmr:
-            return settings.brandMeisterConfigured ? "" : "Set up a DMR network (ID, server, password) in Settings."
+            return settings.configured(settings.dmrNetwork) ? "" : "Set up a DMR network (ID, server, password) in Settings."
         }
     }
 
@@ -248,13 +272,20 @@ final class AppModel {
         }
     }
 
-    // Logs in to the BrandMeister master over Open DMR Terminal, as the
-    // Linux DMR tab does, then subscribes to the talkgroup box's target.
+    // Logs in to the DMR network, as the Linux DMR tab does: BrandMeister's
+    // master over Open DMR Terminal (then subscribes to the talkgroup box's
+    // target), or TGIF over Homebrew.
     private func connectBrandMeister() {
-        guard linkState == .idle, settings.brandMeisterConfigured else { return }
-        let server = settings.bmServer.trimmingCharacters(in: .whitespaces)
+        let network = settings.dmrNetwork
+        guard linkState == .idle, settings.configured(network) else { return }
+        let tgif = network == .tgif
+        let server = (tgif ? settings.tgifServer : settings.bmServer).trimmingCharacters(in: .whitespaces)
         let dmrId = UInt32(clamping: settings.dmrId)
-        let password = settings.bmPassword
+        let repeaterId = UInt32(clamping: settings.repeaterId)
+        let password = tgif ? settings.tgifPassword : settings.bmPassword
+        let callsign = settings.callsign.uppercased()
+        let (latitude, longitude) = (settings.dmrLatitude, settings.dmrLongitude)
+        let (location, description, url) = (settings.dmrLocation, settings.dmrDescription, settings.dmrUrl)
         let thumbdv = settings.thumbdvTarget
         let output = findDevice(settings.outputDevice, .output)
         let input = findDevice(settings.inputDevice, .input)
@@ -262,6 +293,8 @@ final class AppModel {
 
         linkState = .connecting
         linkedMode = .dmr
+        linkedNetwork = network
+        dmr.network = network
         linkedServer = server
         setStatus("Connecting to \(server)...")
         let box = SessionBox()
@@ -272,7 +305,12 @@ final class AppModel {
             let error = await Task.detached { () -> String in
                 var error = String(box.session.openThumbDV(std.string(thumbdv), true))
                 if !error.isEmpty { return error }
-                error = String(box.session.connectBrandMeister(std.string(server), dmrId, std.string(password)))
+                error = tgif
+                    ? String(box.session.connectHomebrew(std.string(server), dmrId, repeaterId, std.string(password),
+                                                         std.string(callsign), latitude, longitude,
+                                                         std.string(location), std.string(description),
+                                                         std.string(url)))
+                    : String(box.session.connectBrandMeister(std.string(server), dmrId, std.string(password)))
                 if !error.isEmpty { box.session.stop() }
                 return error
             }.value
@@ -398,7 +436,7 @@ final class AppModel {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH-mm-ss"
-        let what = linkedMode == .dmr ? "DMR BrandMeister" : "D-Star \(linkedReflector) \(linkedModule)"
+        let what = linkedMode == .dmr ? "DMR \(linkedNetwork.name)" : "D-Star \(linkedReflector) \(linkedModule)"
         let name = "\(formatter.string(from: Date())) \(what)"
             .replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
         let url = folder.appendingPathComponent(name + ".wav")
@@ -424,7 +462,14 @@ final class AppModel {
         if on && linkedMode == .dmr {
             // Keying up also makes RX follow the target, as on Linux.
             box?.session.setTalkgroup(UInt32(settings.dmrTalkgroup), settings.dmrPrivateCall)
-            subscribeToTalkgroupBox()
+            if linkedNetwork == .tgif {
+                // TGIF relays what was last transmitted to: that's the
+                // current subscription (the Linux label).
+                subscribedId = settings.dmrTalkgroup == 4000 ? 0 : settings.dmrTalkgroup
+                subscribedPrivate = false
+            } else {
+                subscribeToTalkgroupBox()
+            }
         }
         ptt = on
         box?.session.setPtt(on)
@@ -633,13 +678,14 @@ final class AppModel {
     }
 
     func setPrivateCall(_ on: Bool) {
-        settings.dmrPrivateCall = on
+        settings.dmrPrivateCall = on && isBrandMeister
     }
 
     // Subscribes to the box's target in place of the previous one
     // (BrandMeister subscriptions add up otherwise).
     func subscribeToTalkgroupBox() {
-        guard let box, linkState == .connected, linkedMode == .dmr, !scanning else { return }
+        guard let box, linkState == .connected, linkedMode == .dmr, linkedNetwork == .brandmeister, !scanning
+        else { return }
         let id = settings.dmrTalkgroup, priv = settings.dmrPrivateCall
         guard id > 0, id != subscribedId || priv != subscribedPrivate else { return }
         if subscribedId != 0 { box.session.unsubscribe(UInt32(subscribedId), subscribedPrivate) }
@@ -674,7 +720,14 @@ final class AppModel {
         settings.dmrFavourites.filter { $0.canMonitor && $0.monitor }.map(\.id)
     }
 
-    var canScan: Bool { linkState == .connected && linkedMode == .dmr && (scanning || !monitoredTalkgroups.isEmpty) }
+    // Scan ticks: BrandMeister group talkgroups only.
+    func canMonitor(_ favourite: DmrFavourite) -> Bool { isBrandMeister && favourite.canMonitor
+    }
+
+    var canScan: Bool {
+        linkState == .connected && linkedMode == .dmr && linkedNetwork == .brandmeister
+            && (scanning || !monitoredTalkgroups.isEmpty)
+    }
 
     // Turning Scan off moves to the talkgroup of the last call heard while
     // scanning -- one of the scanned talkgroups, never a private call to us

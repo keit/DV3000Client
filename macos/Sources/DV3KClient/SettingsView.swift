@@ -52,23 +52,50 @@ struct GeneralSettings: View {
                     get: { settings.dmrId > 0 ? String(settings.dmrId) : "" },
                     set: { settings.dmrId = Int(String($0.filter(\.isNumber).prefix(8))) ?? 0 }),
                     prompt: Text("e.g. your radioid.net-registered ID"))
-                LabeledContent("DMR network:") { Text("BrandMeister") }
-                HStack {
-                    TextField("BrandMeister server:", text: $settings.bmServer,
-                              prompt: Text("pick a master, or type a hostname"))
-                    Menu {
-                        ForEach(model.dmr.masters, id: \.self) { master in
-                            Button(master.label) { settings.bmServer = master.host }
-                        }
-                    } label: {
-                        Text(masterLabel(settings.bmServer))
-                    }
-                    .fixedSize()
-                    .disabled(model.dmr.masters.isEmpty)
-                    .help("BrandMeister's masters, by country")
+                Picker("DMR network:", selection: $settings.dmrNetwork) {
+                    ForEach(AppSettings.DmrNetwork.allCases, id: \.self) { Text($0.name).tag($0) }
                 }
-                SecureField("Hotspot Security password:", text: $settings.bmPassword)
-                    .help("The \"Hotspot Security\" password you set in BrandMeister SelfCare -- not your account password.")
+                .disabled(model.linkState != .idle)
+                .help("Each network has its own server and password; set up both and pick one in the DMR mode")
+                switch settings.dmrNetwork {
+                case .brandmeister:
+                    HStack {
+                        TextField("BrandMeister server:", text: $settings.bmServer,
+                                  prompt: Text("pick a master, or type a hostname"))
+                        Menu {
+                            ForEach(model.dmr.masters, id: \.self) { master in
+                                Button(master.label) { settings.bmServer = master.host }
+                            }
+                        } label: {
+                            Text(masterLabel(settings.bmServer))
+                        }
+                        .fixedSize()
+                        .disabled(model.dmr.masters.isEmpty)
+                        .help("BrandMeister's masters, by country")
+                    }
+                    SecureField("Hotspot Security password:", text: $settings.bmPassword)
+                        .help("The \"Hotspot Security\" password you set in BrandMeister SelfCare -- not your account password.")
+                case .tgif:
+                    TextField("TGIF server:", text: $settings.tgifServer)
+                    SecureField("Hotspot Security Key:", text: $settings.tgifPassword)
+                        .help("The Hotspot Security Key (16 digits) generated on your TGIF account's security page.")
+                    TextField("DMR ID suffix:", text: Binding(
+                        get: { settings.dmrIdSuffix },
+                        set: { settings.dmrIdSuffix = String($0.filter(\.isNumber).prefix(2)) }),
+                        prompt: Text("optional, 2 digits"))
+                        .help("""
+                            Appended to the DMR ID above to form a 9-digit repeater ID. Needed when another hotspot \
+                            or client (e.g. BlueDV) is connected under the same DMR ID at the same time -- each \
+                            simultaneous connection must have a unique ID. Leave blank to use the plain DMR ID.
+                            """)
+                    TextField("Latitude:", value: $settings.dmrLatitude,
+                              format: .number.precision(.fractionLength(0 ... 4)))
+                    TextField("Longitude:", value: $settings.dmrLongitude,
+                              format: .number.precision(.fractionLength(0 ... 4)))
+                    TextField("Location:", text: limited($settings.dmrLocation, 20))
+                    TextField("Description:", text: limited($settings.dmrDescription, 19))
+                    TextField("URL:", text: $settings.dmrUrl, prompt: Text("optional, e.g. a page about your station"))
+                }
             }
         }
         .formStyle(.grouped)

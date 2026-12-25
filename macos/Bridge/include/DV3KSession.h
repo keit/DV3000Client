@@ -60,6 +60,17 @@ public:
     // password is the Hotspot Security password. Returns an error, or "".
     std::string connectBrandMeister(const std::string &server, unsigned dmrId, const std::string &password);
 
+    // Logs in to a Homebrew/MMDVM master (TGIF), as the Linux DMR tab does
+    // for TGIF. server is "host" or "host:port" (port 62031 by default);
+    // repeaterId is dmrId, or dmrId*100 + a 2-digit suffix (TGIF's ESSID);
+    // password is TGIF's Hotspot Security Key. callsign and the rest are
+    // the RPTC fields shown on the master's dashboard. Homebrew has no
+    // subscriptions: the master relays the talkgroup last transmitted to.
+    std::string connectHomebrew(const std::string &server, unsigned dmrId, unsigned repeaterId,
+                                const std::string &password, const std::string &callsign, double latitude,
+                                double longitude, const std::string &location, const std::string &description,
+                                const std::string &url);
+
     // BrandMeister subscriptions (additive: unsubscribe the old target to
     // switch). From the main thread, while connected.
     void subscribe(unsigned id, bool privateCall);

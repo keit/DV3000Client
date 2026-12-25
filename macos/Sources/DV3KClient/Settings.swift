@@ -55,22 +55,60 @@ final class AppSettings {
     enum Mode: String { case dstar, dmr }
     var mode: Mode { didSet { save("mode", mode.rawValue) } }
 
-    // DMR, as the Linux Settings' DMR box: the DMR ID (0 = not set), the
-    // BrandMeister master ("5051.master.brandmeister.network", or
-    // host:port) and its Hotspot Security password.
+    // DMR, as the Linux Settings' DMR box: the DMR ID (0 = not set), shared
+    // by both networks, and the network the DMR mode is on.
     var dmrId: Int { didSet { save("dmrId", dmrId) } }
+    enum DmrNetwork: String, CaseIterable {
+        case brandmeister, tgif
+        var name: String { self == .tgif ? "TGIF" : "BrandMeister" }
+    }
+    var dmrNetwork: DmrNetwork { didSet { save("dmrNetwork", dmrNetwork.rawValue) } }
+    // BrandMeister (Open DMR Terminal): a master
+    // ("5051.master.brandmeister.network", or host:port) and its Hotspot
+    // Security password.
     var bmServer: String { didSet { save("bmServer", bmServer) } }
     var bmPassword: String { didSet { save("bmPassword", bmPassword) } }
+    // TGIF (Homebrew/MMDVM): server, Hotspot Security Key, the optional
+    // 2-digit ID suffix (ESSID) and the RPTC fields shown on its dashboard.
+    var tgifServer: String { didSet { save("tgifServer", tgifServer) } }
+    var tgifPassword: String { didSet { save("tgifPassword", tgifPassword) } }
+    var dmrIdSuffix: String { didSet { save("dmrIdSuffix", dmrIdSuffix) } }
+    var dmrLatitude: Double { didSet { save("dmrLatitude", dmrLatitude) } }
+    var dmrLongitude: Double { didSet { save("dmrLongitude", dmrLongitude) } }
+    var dmrLocation: String { didSet { save("dmrLocation", dmrLocation) } }
+    var dmrDescription: String { didSet { save("dmrDescription", dmrDescription) } }
+    var dmrUrl: String { didSet { save("dmrUrl", dmrUrl) } }
     // The talkgroup box (a talkgroup, or a DMR ID when Private call is on).
     var dmrTalkgroup: Int { didSet { save("dmrTalkgroup", dmrTalkgroup) } }
     var dmrPrivateCall: Bool { didSet { save("dmrPrivateCall", dmrPrivateCall) } }
-    // BrandMeister favourites: the Linux dmr_favourites.json entries.
+    // Favourites, one list per network as on Linux (dmr_favourites.json,
+    // dmr_favourites_tgif.json): talkgroup numbers differ between them.
+    var bmFavourites: [DmrFavourite] {
+        didSet { save("dmrFavourites", (try? JSONEncoder().encode(bmFavourites)) ?? Data()) }
+    }
+    var tgifFavourites: [DmrFavourite] {
+        didSet { save("tgifFavourites", (try? JSONEncoder().encode(tgifFavourites)) ?? Data()) }
+    }
+    // The chosen network's.
     var dmrFavourites: [DmrFavourite] {
-        didSet { save("dmrFavourites", (try? JSONEncoder().encode(dmrFavourites)) ?? Data()) }
+        get { dmrNetwork == .tgif ? tgifFavourites : bmFavourites }
+        set { if dmrNetwork == .tgif { tgifFavourites = newValue } else { bmFavourites = newValue } }
     }
 
-    // BrandMeister can be connected once the DMR ID, server and password are in.
-    var brandMeisterConfigured: Bool { dmrId > 0 && !bmServer.isEmpty && !bmPassword.isEmpty }
+    // A network can be connected once the DMR ID, its server and its
+    // password are in; the DMR mode lists only those.
+    func configured(_ network: DmrNetwork) -> Bool {
+        guard dmrId > 0 else { return false }
+        switch network {
+        case .brandmeister: return !bmServer.isEmpty && !bmPassword.isEmpty
+        case .tgif: return !tgifServer.isEmpty && !tgifPassword.isEmpty
+        }
+    }
+    var configuredNetworks: [DmrNetwork] { DmrNetwork.allCases.filter(configured) }
+
+    // The 9-digit repeater ID TGIF sees: the DMR ID plus the 2-digit
+    // suffix, or the plain DMR ID when it's blank.
+    var repeaterId: Int { dmrIdSuffix.count == 2 ? dmrId * 100 + (Int(dmrIdSuffix) ?? 0) : dmrId }
 
     init() {
         Self.migrateFromBareExecutable()
@@ -100,11 +138,21 @@ final class AppSettings {
         favourites = d.stringArray(forKey: "favourites") ?? []
         mode = Mode(rawValue: d.string(forKey: "mode") ?? "") ?? .dstar
         dmrId = d.integer(forKey: "dmrId")
+        dmrNetwork = DmrNetwork(rawValue: d.string(forKey: "dmrNetwork") ?? "") ?? .brandmeister
         bmServer = d.string(forKey: "bmServer") ?? ""
         bmPassword = d.string(forKey: "bmPassword") ?? ""
+        tgifServer = d.string(forKey: "tgifServer") ?? "tgif.network"
+        tgifPassword = d.string(forKey: "tgifPassword") ?? ""
+        dmrIdSuffix = d.string(forKey: "dmrIdSuffix") ?? ""
+        dmrLatitude = d.double(forKey: "dmrLatitude")
+        dmrLongitude = d.double(forKey: "dmrLongitude")
+        dmrLocation = d.string(forKey: "dmrLocation") ?? "Unknown"
+        dmrDescription = d.string(forKey: "dmrDescription") ?? "DV3000Client"
+        dmrUrl = d.string(forKey: "dmrUrl") ?? ""
         dmrTalkgroup = d.integer(forKey: "dmrTalkgroup")
         dmrPrivateCall = d.bool(forKey: "dmrPrivateCall")
-        dmrFavourites = d.data(forKey: "dmrFavourites").flatMap { try? JSONDecoder().decode([DmrFavourite].self, from: $0) } ?? []
+        bmFavourites = d.data(forKey: "dmrFavourites").flatMap { try? JSONDecoder().decode([DmrFavourite].self, from: $0) } ?? []
+        tgifFavourites = d.data(forKey: "tgifFavourites").flatMap { try? JSONDecoder().decode([DmrFavourite].self, from: $0) } ?? []
     }
 
     // Run as a bare executable (.build/debug/DV3KClient), the app has no

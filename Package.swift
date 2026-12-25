@@ -26,6 +26,18 @@ let package = Package(
                 "src/vocoder_pipeline.cpp",
                 "src/dextra_client.cpp",
                 "src/dmr_rewind.cpp",
+                "src/dmr_client.cpp",
+                "src/dmr_voice.cpp",
+                // xlxd's DMR FEC coders, through symlinks next to our own
+                // cutils.h (xlxd's is GPLv2-only): their #include "cutils.h"
+                // looks in the symlink's folder first, as CMake's copies do.
+                "macos/Bridge/dmr_fec/cbptc19696.cpp",
+                "macos/Bridge/dmr_fec/cgolay2087.cpp",
+                "macos/Bridge/dmr_fec/cqr1676.cpp",
+                "macos/Bridge/dmr_fec/chamming.cpp",
+                "macos/Bridge/dmr_fec/crs129.cpp",
+                "macos/Bridge/dmr_fec/ccrc.cpp",
+                "macos/Bridge/dmr_fec/cutils.cpp",
                 "src/dmr_transport.cpp",
                 "src/sha256.cpp",
                 "src/wav_recorder.cpp",
@@ -38,6 +50,7 @@ let package = Package(
             cxxSettings: [
                 .headerSearchPath("third_party/serialDV"),
                 .headerSearchPath("src"),
+                .headerSearchPath("macos/Bridge/dmr_fec"),
                 .define("serialdv_STATIC"),
             ]
         ),

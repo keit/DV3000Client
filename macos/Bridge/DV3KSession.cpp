@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
@@ -16,6 +17,7 @@
 #include "audio_gain.h"
 #include "auto_level.h"
 #include "dextra_client.h"
+#include "dmr_client.h"
 #include "dmr_rewind.h"
 #include "http_get.h"
 #include "dvcontroller.h"
@@ -136,11 +138,14 @@ struct DV3KSession::Impl {
 
 
     // Declared in construction order; stop() tears them down in reverse.
-    // One of client (D-Star) and rewind (BrandMeister) is live at a time.
+    // One of client (D-Star) and dmrLink (DMR) is live at a time; rewind
+    // is dmrLink when it's BrandMeister's Open DMR Terminal (subscriptions
+    // exist only there).
     std::unique_ptr<SerialDV::DVController> dv;
     std::unique_ptr<audio::VocoderPipeline> vocoder;
     std::unique_ptr<dextra::DextraClient> client;
-    std::unique_ptr<dmr::rewind::RewindClient> rewind;
+    std::unique_ptr<dmr::DmrTransport> dmrLink;
+    dmr::rewind::RewindClient *rewind = nullptr;
     std::thread network;
     std::thread transmitter;
     std::atomic<bool> running{false};
@@ -284,10 +289,13 @@ struct DV3KSession::Impl {
     void addToBurst(const uint8_t *ambe) {
         std::memcpy(burst[burstCount++], ambe, dmr::AMBE_FRAME_SIZE);
         if (burstCount == 3) {
-            rewind->sendVoiceFrame(burstStream, burst[0], burst[1], burst[2]);
+            dmrLink->sendVoiceFrame(burstStream, burst[0], burst[1], burst[2]);
             burstCount = 0;
         }
     }
+
+    void attachDmrSinks(dmr::DmrTransport &link);
+    void startDmr(std::unique_ptr<dmr::DmrTransport> link, const std::string &logLine);
 
     void stop() {
         running = false;
@@ -301,10 +309,11 @@ struct DV3KSession::Impl {
             // Dropped explicitly rather than left for the server to clean up.
             for (auto [id, priv] : subscriptions)
                 rewind->unsubscribe(id, priv ? dmr::rewind::SessionType::PrivateVoice : dmr::rewind::SessionType::GroupVoice);
-            rewind->disconnect();
         }
+        if (dmrLink) dmrLink->disconnect();
         subscriptions.clear();
-        rewind.reset();
+        rewind = nullptr;
+        dmrLink.reset();
         vocoder.reset(); // waits for what's in flight
         if (dv) dv->close();
         dv.reset();
@@ -380,30 +389,30 @@ std::string DV3KSession::connectDExtra(const std::string &host, char module, con
     return {};
 }
 
-std::string DV3KSession::connectBrandMeister(const std::string &server, unsigned dmrId, const std::string &password) {
-    Impl &s = *m_impl;
-    if (!s.vocoder) return "ThumbDV is not open";
-    Impl *impl = m_impl.get();
+namespace {
 
-    std::string host = server;
-    uint16_t port = dmr::rewind::DEFAULT_PORT;
+// "host" or "host:port".
+void splitServer(const std::string &server, uint16_t defaultPort, std::string &host, uint16_t &port) {
+    host = server;
+    port = defaultPort;
     size_t colon = host.rfind(':');
     if (colon != std::string::npos) {
         port = static_cast<uint16_t>(std::atoi(host.c_str() + colon + 1));
         host = host.substr(0, colon);
     }
+}
 
-    auto client = std::make_unique<dmr::rewind::RewindClient>();
-    dmr::g_running = 1;
-    s.lastReceive = 0;
-    if (!client->open(host, port)) return "Failed to open network socket to " + server;
-    client->setIdentity(dmrId, password, "DV3000Client");
-    // Each burst's 3 AMBE+2 frames, decoded in order (makeVoiceRxHandler).
-    client->setVoiceRxSink([impl](const uint8_t *a0, const uint8_t *a1, const uint8_t *a2) {
+} // namespace
+
+// What every DMR backend does the same way: received bursts decoded in
+// order (Linux makeVoiceRxHandler), and headers posted for Last Heard.
+void DV3KSession::Impl::attachDmrSinks(dmr::DmrTransport &link) {
+    Impl *impl = this;
+    link.setVoiceRxSink([impl](const uint8_t *a0, const uint8_t *a1, const uint8_t *a2) {
         for (const uint8_t *ambe : {a0, a1, a2})
             impl->vocoder->decode(ambe, [impl](const short *pcm) { impl->receive(pcm); });
     });
-    client->setHeaderSink([impl](uint32_t src, uint32_t dst) {
+    link.setHeaderSink([impl](uint32_t src, uint32_t dst) {
         DV3KEvent event;
         event.kind = DV3KEvent::DmrHeader;
         event.srcId = src;
@@ -411,20 +420,20 @@ std::string DV3KSession::connectBrandMeister(const std::string &server, unsigned
         event.text = "RX " + std::to_string(src) + " -> " + std::to_string(dst);
         impl->post(std::move(event));
     });
-    dmr::LinkResult result = client->link();
-    if (result != dmr::LinkResult::Success) {
-        client->disconnect();
-        return std::string("Master rejected the connection: ") + dmr::ToString(result);
-    }
+}
 
-    s.rewind = std::move(client);
-    s.txBegin = [impl] {
+// Once linked: transmissions as 60 ms bursts (Linux dmr::captureThread),
+// and the network and transmit threads.
+void DV3KSession::Impl::startDmr(std::unique_ptr<dmr::DmrTransport> link, const std::string &logLine) {
+    Impl *impl = this;
+    impl->dmrLink = std::move(link);
+    impl->txBegin = [impl] {
         impl->burstCount = 0;
-        impl->burstStream = impl->rewind->beginVoiceTx(
+        impl->burstStream = impl->dmrLink->beginVoiceTx(
             impl->talkgroup.load(), impl->privateCall.load() ? dmr::CallType::Private : dmr::CallType::Group);
     };
-    s.txFrame = [impl](const uint8_t *ambe) { impl->addToBurst(ambe); };
-    s.txEnd = [impl] {
+    impl->txFrame = [impl](const uint8_t *ambe) { impl->addToBurst(ambe); };
+    impl->txEnd = [impl] {
         // A partial burst (released part-way through its 3 frames) goes
         // out padded with silence rather than short.
         if (impl->burstCount > 0) {
@@ -434,15 +443,73 @@ std::string DV3KSession::connectBrandMeister(const std::string &server, unsigned
             impl->vocoder->drain();
             impl->burstCount = 0; // a padding frame that failed: drop the partial burst
         }
-        impl->rewind->endVoiceTx(impl->burstStream);
+        impl->dmrLink->endVoiceTx(impl->burstStream);
     };
-    s.running = true;
-    s.network = std::thread([impl]() {
-        impl->rewind->run();
+    impl->running = true;
+    impl->network = std::thread([impl]() {
+        impl->dmrLink->run();
         if (impl->running) impl->post("dmr: the master stopped answering");
     });
-    s.transmitter = std::thread([impl]() { impl->transmitLoop(); });
-    s.post("Logged in to " + server + " as DMR ID " + std::to_string(dmrId));
+    impl->transmitter = std::thread([impl]() { impl->transmitLoop(); });
+    impl->post(logLine);
+}
+
+std::string DV3KSession::connectBrandMeister(const std::string &server, unsigned dmrId, const std::string &password) {
+    Impl &s = *m_impl;
+    if (!s.vocoder) return "ThumbDV is not open";
+    std::string host;
+    uint16_t port;
+    splitServer(server, dmr::rewind::DEFAULT_PORT, host, port);
+
+    auto client = std::make_unique<dmr::rewind::RewindClient>();
+    dmr::g_running = 1;
+    s.lastReceive = 0;
+    if (!client->open(host, port)) return "Failed to open network socket to " + server;
+    client->setIdentity(dmrId, password, "DV3000Client");
+    s.attachDmrSinks(*client);
+    dmr::LinkResult result = client->link();
+    if (result != dmr::LinkResult::Success) {
+        client->disconnect();
+        return std::string("Master rejected the connection: ") + dmr::ToString(result);
+    }
+    s.rewind = client.get();
+    s.startDmr(std::move(client), "Logged in to " + server + " as DMR ID " + std::to_string(dmrId));
+    return {};
+}
+
+std::string DV3KSession::connectHomebrew(const std::string &server, unsigned dmrId, unsigned repeaterId,
+                                         const std::string &password, const std::string &callsign, double latitude,
+                                         double longitude, const std::string &location,
+                                         const std::string &description, const std::string &url) {
+    Impl &s = *m_impl;
+    if (!s.vocoder) return "ThumbDV is not open";
+    std::string host;
+    uint16_t port;
+    splitServer(server, dmr::HOMEBREW_MASTER_PORT, host, port);
+
+    auto client = std::make_unique<dmr::DmrClient>();
+    dmr::g_running = 1;
+    s.lastReceive = 0;
+    if (!client->open(host, port)) return "Failed to open network socket to " + server;
+    // Frequency, color code and time slot keep RepeaterConfig's hotspot
+    // defaults, as on Linux.
+    dmr::RepeaterConfig config;
+    config.callsign = callsign;
+    config.latitude = static_cast<float>(latitude);
+    config.longitude = static_cast<float>(longitude);
+    config.location = location;
+    config.description = description;
+    config.url = url;
+    std::fprintf(stderr, "dmr: repeater ID %u (DMR ID %u%s)\n", repeaterId, dmrId,
+                 repeaterId == dmrId ? "" : " + suffix");
+    client->setIdentity(dmrId, password, config, repeaterId);
+    s.attachDmrSinks(*client);
+    dmr::LinkResult result = client->link();
+    if (result != dmr::LinkResult::Success) {
+        client->disconnect();
+        return std::string("Master rejected the connection: ") + dmr::ToString(result);
+    }
+    s.startDmr(std::move(client), "Logged in to " + server + " as repeater ID " + std::to_string(repeaterId));
     return {};
 }
 

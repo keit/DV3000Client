@@ -19,6 +19,8 @@ struct ContentView: View {
                     .help("Settings")
             }
         }
+        // Settings can pick the network too: the lists follow it.
+        .onChange(of: model.settings.dmrNetwork) { model.setDmrNetwork(model.settings.dmrNetwork) }
         .alert("Connect failed", isPresented: Binding(
             get: { model.connectError != nil }, set: { if !$0 { model.connectError = nil } })) {
             Button("OK") {}
@@ -168,14 +170,26 @@ struct DmrControls: View {
     var body: some View {
         let settings = model.settings
         let connected = model.linkState == .connected
+        controls(settings, connected)
+            .onAppear { model.normaliseDmrNetwork() }
+            .onChange(of: settings.configuredNetworks) { model.normaliseDmrNetwork() }
+    }
+
+    @ViewBuilder private func controls(_ settings: AppSettings, _ connected: Bool) -> some View {
         Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
             GridRow {
                 Text("Network:").gridColumnAlignment(.trailing)
-                if settings.brandMeisterConfigured {
-                    Text("BrandMeister")
-                } else {
+                // The networks that are set up, as Linux's combo lists them.
+                if settings.configuredNetworks.isEmpty {
                     SettingsLink { Text("Set up in Settings...") }
                         .help("Set up a DMR network (ID, server, password) in Settings.")
+                } else {
+                    Picker("Network:", selection: Binding(get: { model.dmrNetwork },
+                                                          set: { model.setDmrNetwork($0) })) {
+                        ForEach(settings.configuredNetworks, id: \.self) { Text($0.name).tag($0) }
+                    }
+                    .labelsHidden()
+                    .disabled(model.linkState != .idle)
                 }
             }
             GridRow {
@@ -191,7 +205,10 @@ struct DmrControls: View {
                 Color.clear.frame(width: 1, height: 1)
                 Toggle("Private call", isOn: Binding(get: { settings.dmrPrivateCall },
                                                      set: { model.setPrivateCall($0) }))
-                    .help("Call a DMR ID (unit to unit) instead of a talkgroup, e.g. 9990 for BrandMeister's Parrot echo test")
+                    .disabled(!model.isBrandMeister)
+                    .help(model.isBrandMeister
+                        ? "Call a DMR ID (unit to unit) instead of a talkgroup, e.g. 9990 for BrandMeister's Parrot echo test"
+                        : "TGIF has no private calls")
             }
         }
         HStack(spacing: 8) {
@@ -216,8 +233,9 @@ struct DmrControls: View {
             Spacer(minLength: 4)
             Button("Unsubscribe") { model.unsubscribe() }
                 .controlSize(.small)
-                .disabled(!connected || model.subscribedId == 0)
-                .help("Stop receiving the current subscription")
+                .disabled(!connected || model.subscribedId == 0 || !model.isBrandMeister)
+                .help(model.isBrandMeister ? "Stop receiving the current subscription"
+                                           : "On TGIF, transmit to 4000 to stop receiving")
         }
     }
 }
@@ -274,7 +292,7 @@ struct DmrFavouritesList: View {
             set: { if let f = $0 { model.pickTalkgroup(f.id, privateCall: f.private) } })) {
             ForEach(favourites, id: \.self) { favourite in
                 HStack(spacing: 8) {
-                    if favourite.canMonitor {
+                    if model.canMonitor(favourite) {
                         Toggle("", isOn: Binding(get: { favourite.monitor },
                                                  set: { model.setMonitor(favourite, $0) }))
                             .labelsHidden()
@@ -629,7 +647,7 @@ struct DisplayPanel: View {
         let call = model.lastDmrCall
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             fieldLabel("Network:")
-            Text("BrandMeister").font(.system(size: 20, weight: .semibold))
+            Text(model.dmrNetwork.name).font(.system(size: 20, weight: .semibold))
             if model.linkState == .connected {
                 Text(model.linkedServer).font(.system(size: 14)).foregroundStyle(.secondary).lineLimit(1)
             }

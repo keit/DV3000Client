@@ -126,6 +126,7 @@ struct DV3KSession::Impl {
 
     audio::WavRecorder recorder; // written on the vocoder's reply thread
     std::string txMessage;
+    std::string suffix;
 
     std::mutex eventMutex;
     std::deque<DV3KEvent> events;
@@ -293,6 +294,8 @@ std::string DV3KSession::openThumbDV(const std::string &device) {
 
 void DV3KSession::setTxMessage(const std::string &message) { m_impl->txMessage = message; }
 
+void DV3KSession::setSuffix(const std::string &suffix) { m_impl->suffix = suffix; }
+
 std::string DV3KSession::connectDExtra(const std::string &host, char module, const std::string &callsign, char myModule) {
     Impl &s = *m_impl;
     if (!s.vocoder) return "ThumbDV is not open";
@@ -303,7 +306,7 @@ std::string DV3KSession::connectDExtra(const std::string &host, char module, con
         [impl](const short *pcm) { impl->receive(pcm); },
         nullptr);
     client->setVocoder(s.vocoder.get());
-    client->setIdentity(callsign, myModule);
+    client->setIdentity(callsign, myModule, s.suffix);
     client->setTxMessage(s.txMessage);
     client->setHeaderSink([impl](const dextra::DStarHeader &h) {
         DV3KEvent event = Impl::headerEvent(DV3KEvent::RxHeader, h);
@@ -438,4 +441,21 @@ double DV3KSession::decodeRoundTripMs() const {
 double DV3KSession::encodeRoundTripMs() const {
     const auto &dv = m_impl->dv;
     return dv ? dv->recentEncodeMicros() / 1000.0 : 0.0;
+}
+
+bool DV3KSession::thumbdvResponding() const {
+    const auto &dv = m_impl->dv;
+    return !dv || dv->isResponding();
+}
+
+int DV3KSession::foreignReplies() const {
+    const auto &vocoder = m_impl->vocoder;
+    return vocoder ? static_cast<int>(vocoder->foreignReplies()) : 0;
+}
+
+bool DV3KSession::testThumbDV(const std::string &target) {
+    SerialDV::DVController dv;
+    bool ok = dv.open(target);
+    if (ok) dv.close();
+    return ok;
 }

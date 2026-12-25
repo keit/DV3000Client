@@ -40,6 +40,10 @@ public:
     // characters). Set before connectDExtra().
     void setTxMessage(const std::string &message);
 
+    // The MYCALL2 suffix sent in what we transmit (up to 4 characters,
+    // blank by default). Set before connectDExtra().
+    void setSuffix(const std::string &suffix);
+
     // Links to a DExtra (XLX/XRF) reflector module and starts receiving,
     // and transmitting whenever PTT is on.
     // host is a name or IP address (port 30001). Returns an error, or "".
@@ -107,6 +111,18 @@ public:
     // The ThumbDV's recent round trips in milliseconds (0 when idle).
     double decodeRoundTripMs() const;
     double encodeRoundTripMs() const;
+
+    // False while the ThumbDV has stopped answering (e.g. an AMBEServer
+    // that went deaf), true again once it answers.
+    bool thumbdvResponding() const;
+
+    // Replies to requests this session never sent, since it opened the
+    // ThumbDV: another program using it (VocoderPipeline::foreignReplies).
+    int foreignReplies() const;
+
+    // Settings' Test button for an AMBEServer: opens host:port and closes it
+    // again. Blocks for up to a few seconds. True if the ThumbDV answered.
+    static bool testThumbDV(const std::string &target);
 
 private:
     struct Impl;

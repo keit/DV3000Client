@@ -7,18 +7,38 @@ import Observation
 @Observable
 final class AppSettings {
     var callsign: String { didSet { save("callsign", callsign) } }
-    // The letter after the callsign in MY and the DExtra login ("ZL2MIM C").
+    // MYCALL2: a separate 4-character header field, blank by default.
+    var suffix: String { didSet { save("suffix", suffix) } }
+    // Which of the operator's D-Star terminals this app is: the letter in
+    // the 8th byte of MY and of the login ("ZL2MIM C").
     var moduleSuffix: String { didSet { save("moduleSuffix", moduleSuffix) } }
     // Up to 20 characters sent with every transmission.
     var txMessage: String { didSet { save("txMessage", txMessage) } }
-    // A serial device (/dev/cu.usbserial-...) or host:port for an AMBEServer.
-    var thumbdv: String { didSet { save("thumbdv", thumbdv) } }
+
+    // Where the ThumbDV is: a local serial device, or one served over UDP
+    // by AMBEServer on another machine. Both sets of fields are kept, so
+    // switching the mode doesn't lose the other one.
+    enum ThumbDVMode: String { case serial, network }
+    var thumbdvMode: ThumbDVMode { didSet { save("thumbdvMode", thumbdvMode.rawValue) } }
+    var thumbdvDevice: String { didSet { save("thumbdvDevice", thumbdvDevice) } }
+    var thumbdvHost: String { didSet { save("thumbdvHost", thumbdvHost) } }
+    var thumbdvPort: Int { didSet { save("thumbdvPort", thumbdvPort) } }
+
+    // What DV3KSession.openThumbDV() takes: the serial path, or "host:port".
+    // Empty when the chosen mode isn't filled in yet.
+    var thumbdvTarget: String {
+        switch thumbdvMode {
+        case .serial: return thumbdvDevice
+        case .network: return thumbdvHost.isEmpty ? "" : "\(thumbdvHost):\(thumbdvPort)"
+        }
+    }
     // Device names; "" means the system default.
     var inputDevice: String { didSet { save("inputDevice", inputDevice) } }
     var inputChannel: Int { didSet { save("inputChannel", inputChannel) } }
     var outputDevice: String { didSet { save("outputDevice", outputDevice) } }
 
-    // The reflector and module picked last, picked again at launch.
+    // The reflector and module picked last, picked again at launch; module
+    // "" means none chosen ("Select module...").
     var reflector: String { didSet { save("reflector", reflector) } }
     var module: String { didSet { save("module", module) } }
 
@@ -35,14 +55,24 @@ final class AppSettings {
         Self.migrateFromBareExecutable()
         let d = UserDefaults.standard
         callsign = d.string(forKey: "callsign") ?? ""
+        suffix = d.string(forKey: "suffix") ?? ""
         moduleSuffix = d.string(forKey: "moduleSuffix") ?? "B"
         txMessage = d.string(forKey: "txMessage") ?? ""
-        thumbdv = d.string(forKey: "thumbdv") ?? AppSettings.serialPorts().first ?? ""
+        // Earlier builds kept one "thumbdv" value: a path, or host:port.
+        let old = d.string(forKey: "thumbdv") ?? ""
+        let oldIsNetwork = old.contains(":")
+        thumbdvMode = ThumbDVMode(rawValue: d.string(forKey: "thumbdvMode") ?? "") ?? (oldIsNetwork ? .network : .serial)
+        thumbdvDevice = d.string(forKey: "thumbdvDevice")
+            ?? (oldIsNetwork || old.isEmpty ? AppSettings.serialPorts().first ?? "" : old)
+        thumbdvHost = d.string(forKey: "thumbdvHost")
+            ?? (oldIsNetwork ? String(old[..<old.lastIndex(of: ":")!]) : "")
+        thumbdvPort = d.object(forKey: "thumbdvPort") as? Int
+            ?? (oldIsNetwork ? Int(old[old.index(after: old.lastIndex(of: ":")!)...]) ?? 2460 : 2460)
         inputDevice = d.string(forKey: "inputDevice") ?? ""
         inputChannel = max(1, d.integer(forKey: "inputChannel"))
         outputDevice = d.string(forKey: "outputDevice") ?? ""
         reflector = d.string(forKey: "reflector") ?? ""
-        module = d.string(forKey: "module") ?? "A"
+        module = d.string(forKey: "module") ?? "" // "" = not chosen yet
         micVolume = d.object(forKey: "micVolume") as? Int ?? 50
         speakerVolume = d.object(forKey: "speakerVolume") as? Int ?? 50
         autoLevel = d.object(forKey: "autoLevel") as? Bool ?? true

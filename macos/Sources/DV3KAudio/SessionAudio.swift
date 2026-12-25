@@ -90,3 +90,69 @@ public final class SessionAudio {
         }
     }
 }
+
+// Settings' audio Test buttons, as on Linux.
+@MainActor
+public enum AudioTests {
+    // Captures channel (from 1) of device, or the default input, until the
+    // returned test is stopped; its peakDb() feeds the Settings meter. The
+    // first start asks for Microphone access.
+    public static func startInput(device: AudioDevice?, channel: Int) throws -> InputTest {
+        let test = InputTest()
+        let audio = SessionAudio(box: test.box)
+        try audio.startCapture(device: device, channel: channel)
+        test.audio = audio
+        return test
+    }
+
+    // One second of a 440 Hz sine wave through device, or the default
+    // output -- enough to confirm the right output was picked. Same tone as
+    // the Linux app's (amplitude 8000 of 32767).
+    public static func playTone(device: AudioDevice?) async throws {
+        let engine = AVAudioEngine()
+        if let device {
+            guard let unit = engine.outputNode.audioUnit, AudioDevices.use(device, on: unit) else {
+                throw AudioError(description: "Cannot switch audio output to \(device.name)")
+            }
+        }
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 8000, channels: 1, interleaved: false)!
+        let source = makeToneNode(format: format)
+        engine.attach(source)
+        engine.connect(source, to: engine.mainMixerNode, format: format)
+        do {
+            try engine.start()
+        } catch {
+            throw AudioError(description: "Cannot start audio output: \(error.localizedDescription)")
+        }
+        try? await Task.sleep(for: .seconds(1))
+        engine.stop()
+    }
+
+    nonisolated private static func makeToneNode(format: AVAudioFormat) -> AVAudioSourceNode {
+        let step = 2 * Double.pi * 440 / 8000
+        nonisolated(unsafe) var phase = 0.0 // render thread only
+        return AVAudioSourceNode(format: format) { _, _, frameCount, bufferList -> OSStatus in
+            let samples = UnsafeMutableAudioBufferListPointer(bufferList)[0].mData!.assumingMemoryBound(to: Float.self)
+            for i in 0 ..< Int(frameCount) {
+                samples[i] = Float(8000.0 / 32768.0 * sin(phase))
+                phase += step
+                if phase >= 2 * Double.pi { phase -= 2 * Double.pi }
+            }
+            return noErr
+        }
+    }
+}
+
+@MainActor
+public final class InputTest {
+    let box = SessionBox()
+    var audio: SessionAudio?
+
+    // Peak of the latest batch, dBFS (-120 for silence), before any volume.
+    public func peakDb() -> Double { box.session.micPeakDb() }
+
+    public func stop() {
+        audio?.stop()
+        audio = nil
+    }
+}

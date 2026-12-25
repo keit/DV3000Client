@@ -11,20 +11,21 @@ struct Reflector: Identifiable, Hashable, Sendable {
     var id: String { name }
 }
 
-// One row of Last Heard: a received transmission.
+// One row of Last Heard: a received transmission (the Linux columns).
 struct HeardEntry: Identifiable {
     let id = UUID()
     let start: Date
-    var end: Date
+    var end: Date // the over's last frame so far, for knowing when it's over
     let callsign: String // MY, with "/MY2" when there's a suffix
-    let myCall: String
-    let urCall: String
-    let rpt1: String
-    let rpt2: String
     let reflector: String
     let module: String
     var message = ""
-    var seconds: Double { end.timeIntervalSince(start) }
+}
+
+// The Linux app's "Last received header" box: kept after the over ends,
+// back to dashes on connect and disconnect.
+struct ReceivedHeader {
+    var myCall = "—", myCall2 = "—", urCall = "—", rpt1 = "—", rpt2 = "—", txMessage = "—"
 }
 
 // DV3KEvent::Kind (Swift doesn't import an enum nested in a C++ struct).
@@ -44,7 +45,12 @@ final class AppModel {
     private(set) var reflectorStatus = "Loading reflectors…"
 
     private(set) var linkState = LinkState.idle
-    private(set) var status = "Not connected"
+    // The status line, worded as on Linux. statusIsError shows it in red.
+    private(set) var status = "Disconnected."
+    private(set) var statusIsError = false
+    @ObservationIgnored private var connectedStatus = ""
+    // A Connect that failed, for the alert the window shows (as on Linux).
+    var connectError: String?
     private(set) var linkedReflector = ""
     private(set) var linkedModule = ""
     private(set) var transmitting = false
@@ -52,7 +58,9 @@ final class AppModel {
     // The row of the transmission being received, while it lasts.
     private(set) var receivingID: HeardEntry.ID?
     private(set) var lastHeard: [HeardEntry] = []
-    private(set) var log: [String] = []
+    private(set) var header = ReceivedHeader()
+    // When the header box's header arrived, nil after connect and disconnect.
+    private(set) var headerTime: Date?
     private(set) var encodeMs = 0.0
     private(set) var decodeMs = 0.0
     // Levels for the meters, dBFS: rise at once, fall ~20 dB a second.
@@ -63,6 +71,13 @@ final class AppModel {
     private(set) var thumbdvSlow = false
     @ObservationIgnored private var slowPolls = 0
     @ObservationIgnored private var fastPolls = 0
+    // Another program is using the ThumbDV: replies arrive for requests
+    // this app never sent (Linux: 3 within 10 s; cleared after 30 s of none).
+    private(set) var thumbdvShared = false
+    @ObservationIgnored private var foreignSeen = 0
+    @ObservationIgnored private var foreignTimes: [Date] = []
+    @ObservationIgnored private var lastForeign = Date.distantPast
+    @ObservationIgnored private var thumbdvDown = false
     // The file Record is writing, nil when not recording.
     private(set) var recordingURL: URL?
 
@@ -72,7 +87,6 @@ final class AppModel {
 
     static let modules = (UnicodeScalar("A").value ... UnicodeScalar("Z").value).map { String(UnicodeScalar($0)!) }
     private static let maxLastHeard = 100
-    private static let maxLog = 500
     // A transmission is over once no frame has come in for this long.
     private static let receiveGapMs = 500.0
     // A header whose audio never arrives stops being "now" after this.
@@ -136,30 +150,36 @@ final class AppModel {
 
     // MARK: Connecting
 
+    // As on Linux, a module must have been chosen ("Select module..." isn't one).
     var canConnect: Bool {
-        linkState == .idle && reflector(named: settings.reflector) != nil && settings.callsign.count >= 3
-            && !settings.thumbdv.isEmpty
+        linkState == .idle && reflector(named: settings.reflector) != nil && !settings.module.isEmpty
+            && settings.callsign.count >= 3 && !settings.thumbdvTarget.isEmpty
     }
 
     func connect() {
         guard linkState == .idle, let target = reflector(named: settings.reflector) else { return }
         let module = settings.module
-        let thumbdv = settings.thumbdv
+        let thumbdv = settings.thumbdvTarget
         let callsign = settings.callsign.uppercased()
         let mySuffix = settings.moduleSuffix.uppercased()
+        let suffix = String(settings.suffix.uppercased().prefix(4))
         let message = String(settings.txMessage.prefix(20))
         let output = findDevice(settings.outputDevice, .output)
         let input = findDevice(settings.inputDevice, .input)
         let channel = settings.inputChannel
 
         linkState = .connecting
-        status = "Connecting to \(target.name) \(module)…"
+        setStatus("Connecting to \(target.host)...")
         let box = SessionBox()
         self.box = box
         applyLevels()
         thumbdvSlow = false
         slowPolls = 0
         fastPolls = 0
+        thumbdvShared = false
+        foreignSeen = 0
+        foreignTimes = []
+        thumbdvDown = false
 
         Task {
             // Opening the ThumbDV and linking block for up to several seconds.
@@ -167,6 +187,7 @@ final class AppModel {
                 var error = String(box.session.openThumbDV(std.string(thumbdv)))
                 if !error.isEmpty { return error }
                 box.session.setTxMessage(std.string(message))
+                box.session.setSuffix(std.string(suffix))
                 error = String(box.session.connectDExtra(std.string(target.host), Self.cchar(module),
                                                          std.string(callsign), Self.cchar(mySuffix)))
                 if !error.isEmpty { box.session.stop() }
@@ -175,36 +196,40 @@ final class AppModel {
             guard error.isEmpty else {
                 self.box = nil
                 linkState = .idle
-                status = error
-                append(error)
+                setStatus("Connect failed: " + error, error: true)
+                log("Connect failed: " + error)
+                connectError = error
                 return
             }
 
             let audio = SessionAudio(box: box)
             do {
-                append("Playing through " + (try audio.startPlayback(device: output)))
-                append("Transmitting from " + (try audio.startCapture(device: input, channel: channel)))
+                log("Playing through " + (try audio.startPlayback(device: output)))
+                log("Transmitting from " + (try audio.startCapture(device: input, channel: channel)))
             } catch {
                 audio.stop()
-                status = "\(error)"
-                append(status)
+                log("Connect failed: \(error)")
+                connectError = "\(error)"
                 linkState = .connected // so disconnect() tears the link down
-                disconnect(status: status)
+                disconnect(status: "Connect failed: \(error)", error: true)
                 return
             }
             self.audio = audio
             linkedReflector = target.name
             linkedModule = module
+            header = ReceivedHeader()
+            headerTime = nil
             linkState = .connected
-            status = "Linked to \(target.name) \(module)"
+            connectedStatus = "Connected to \(target.name), module \(module)"
+            setStatus(connectedStatus)
             startPolling()
         }
     }
 
-    func disconnect(status finalStatus: String? = nil) {
+    func disconnect(status finalStatus: String? = nil, error: Bool = false) {
         guard linkState == .connected, let box else { return }
         linkState = .disconnecting
-        status = "Disconnecting…"
+        setStatus("Disconnecting...")
         setPtt(false)
         setRecording(false)
         audio?.stop()
@@ -219,9 +244,17 @@ final class AppModel {
             transmitting = false
             micDb = -120
             speakerDb = -120
+            header = ReceivedHeader()
+            headerTime = nil
+            thumbdvShared = false
             linkState = .idle
-            status = finalStatus ?? "Not connected"
+            setStatus(finalStatus ?? "Disconnected.", error: error)
         }
+    }
+
+    private func setStatus(_ text: String, error: Bool = false) {
+        status = text
+        statusIsError = error
     }
 
     // Stops the session before the app quits, so the reflector sees DISCONNECT.
@@ -249,7 +282,7 @@ final class AppModel {
             guard let url = recordingURL else { return }
             box.session.stopRecording()
             recordingURL = nil
-            append("Recording saved: \(url.path)")
+            log("recording: saved \(url.path)")
             return
         }
         guard linkState == .connected, recordingURL == nil else { return }
@@ -263,9 +296,9 @@ final class AppModel {
         let error = String(box.session.startRecording(std.string(url.path)))
         if error.isEmpty {
             recordingURL = url
-            append("Recording to \(url.path)")
+            log("recording: started \(url.path)")
         } else {
-            append(error)
+            log("recording: cannot create \(url.path)")
         }
     }
 
@@ -306,11 +339,40 @@ final class AppModel {
                 receivingID = nil // a header with no audio after it
             }
         }
-        micDb = max(box.session.micPeakDb(), micDb - 1)
+        // As on Linux, the mic meter only shows while PTT is down.
+        micDb = ptt ? max(box.session.micPeakDb(), micDb - 1) : max(-120, micDb - 1)
         speakerDb = receivingID == nil ? max(-120, speakerDb - 1) : max(box.session.speakerPeakDb(), speakerDb - 1)
         encodeMs = box.session.encodeRoundTripMs()
         decodeMs = box.session.decodeRoundTripMs()
         checkThumbdvTiming()
+        checkThumbdvShared()
+        checkThumbdvResponding()
+    }
+
+    // " — ThumbDV not responding" on the status line while it's deaf.
+    private func checkThumbdvResponding() {
+        guard let box, linkState == .connected else { return }
+        let down = !box.session.thumbdvResponding()
+        guard down != thumbdvDown else { return }
+        thumbdvDown = down
+        setStatus(down ? connectedStatus + " — ThumbDV not responding" : connectedStatus, error: down)
+    }
+
+    private func checkThumbdvShared() {
+        guard let box else { return }
+        let now = Date()
+        let count = Int(box.session.foreignReplies())
+        while foreignSeen < count {
+            foreignTimes.append(now)
+            foreignSeen += 1
+        }
+        foreignTimes.removeAll { now.timeIntervalSince($0) > 10 }
+        if let last = foreignTimes.last { lastForeign = last }
+        if !thumbdvShared && foreignTimes.count >= 3 {
+            thumbdvShared = true
+        } else if thumbdvShared && now.timeIntervalSince(lastForeign) > 30 {
+            thumbdvShared = false
+        }
     }
 
     // 0 means no audio went that way lately, which counts as neither, so
@@ -328,9 +390,11 @@ final class AppModel {
         slowPolls = 0
         fastPolls = 0
         thumbdvSlow.toggle()
-        let figures = String(format: "%.1f ms encode / %.1f ms decode", encodeMs, decodeMs)
-        append(thumbdvSlow ? "ThumbDV replies averaging \(figures) -- not keeping up with real-time audio"
-                           : "ThumbDV replies back to \(figures)")
+        let figures = encodeMs > 0 && decodeMs > 0
+            ? String(format: "%.1f ms encode / %.1f ms decode", encodeMs, decodeMs)
+            : String(format: "%.1f ms %@", max(encodeMs, decodeMs), encodeMs > 0 ? "encode" : "decode")
+        log(thumbdvSlow ? "thumbdv: replies averaging \(figures) -- not keeping up with real-time audio, which will break up"
+                        : "thumbdv: replies back to \(figures)")
     }
 
     // MARK: Levels
@@ -350,7 +414,7 @@ final class AppModel {
     }
 
     func toggleFavourite() {
-        guard !settings.reflector.isEmpty else { return }
+        guard !settings.reflector.isEmpty, !settings.module.isEmpty else { return }
         let key = Self.favouriteKey(settings.reflector, settings.module)
         if let index = settings.favourites.firstIndex(of: key) {
             settings.favourites.remove(at: index)
@@ -361,6 +425,16 @@ final class AppModel {
 
     func removeFavourite(_ key: String) { settings.favourites.removeAll { $0 == key } }
 
+    // The favourite last clicked, while the reflector and module are still
+    // its: the sidebar shows it selected, and the Delete key removes it.
+    private var pickedFavourite: String?
+
+    var selectedFavourite: String? {
+        guard let key = pickedFavourite, key == Self.favouriteKey(settings.reflector, settings.module),
+              settings.favourites.contains(key) else { return nil }
+        return key
+    }
+
     // Picks a favourite's reflector and module, as if chosen by hand.
     func selectFavourite(_ key: String) {
         guard linkState == .idle else { return }
@@ -368,6 +442,7 @@ final class AppModel {
         guard parts.count == 2 else { return }
         settings.reflector = String(parts[0])
         settings.module = String(parts[1])
+        pickedFavourite = key
     }
 
     private func drainEvents() {
@@ -375,40 +450,45 @@ final class AppModel {
         while true {
             let event = box.session.nextEvent()
             guard let kind = EventKind(rawValue: event.kind), kind != .none else { break }
-            append(String(event.text))
+            log(String(event.text))
             switch kind {
             case .rxHeader:
                 let my = String(event.myCall), my2 = String(event.myCall2)
-                let entry = HeardEntry(start: Date(), end: Date(), callsign: my2.isEmpty ? my : "\(my)/\(my2)",
-                                       myCall: my, urCall: String(event.urCall), rpt1: String(event.rpt1),
-                                       rpt2: String(event.rpt2), reflector: linkedReflector, module: linkedModule)
+                let callsign = my2.isEmpty ? my : "\(my)/\(my2)"
+                let entry = HeardEntry(start: Date(), end: Date(), callsign: callsign,
+                                       reflector: linkedReflector, module: linkedModule)
                 lastHeard.insert(entry, at: 0)
                 if lastHeard.count > Self.maxLastHeard { lastHeard.removeLast(lastHeard.count - Self.maxLastHeard) }
                 receivingID = entry.id
+                header = ReceivedHeader(myCall: dash(my), myCall2: dash(my2), urCall: dash(String(event.urCall)),
+                                        rpt1: dash(String(event.rpt1)), rpt2: dash(String(event.rpt2)))
+                headerTime = entry.start
             case .rxMessage:
-                let my = String(event.myCall)
-                if let index = lastHeard.firstIndex(where: { $0.myCall == my }) {
-                    lastHeard[index].message = String(event.message)
+                let my = String(event.myCall), my2 = String(event.myCall2)
+                let callsign = my2.isEmpty ? my : "\(my)/\(my2)"
+                let message = String(event.message)
+                // The header box may show another stream's header by now.
+                if header.myCall == my && header.rpt1 == String(event.rpt1) { header.txMessage = message }
+                // The newest row for this callsign, added moments before.
+                if let index = lastHeard.prefix(10).firstIndex(where: { $0.callsign == callsign }) {
+                    lastHeard[index].message = message
                 }
             case .txStart:
                 transmitting = true
-                status = "Transmitting on \(linkedReflector) \(linkedModule)"
             case .txEnd:
                 transmitting = false
-                status = "Linked to \(linkedReflector) \(linkedModule)"
             default:
                 break
             }
         }
     }
 
-    private func append(_ line: String) {
-        let stamp = Date().formatted(date: .omitted, time: .standard)
-        log.append("\(stamp)  \(line)")
-        print("\(stamp)  \(line)") // also to the terminal it was launched from
-        fflush(stdout)
-        if log.count > Self.maxLog { log.removeFirst(log.count - Self.maxLog) }
+    // To stderr, which LogFile copies into the log file with a timestamp.
+    private func log(_ line: String) {
+        fputs(line + "\n", stderr)
     }
+
+    private func dash(_ s: String) -> String { s.isEmpty ? "—" : s }
 
     // MARK: Helpers
 

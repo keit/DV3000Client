@@ -25,7 +25,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct DV3KClientApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @State private var model = AppModel()
+    @State private var model: AppModel
+
+    init() {
+        LogFile.start() // first, so the whole run is in the log
+        _model = State(initialValue: AppModel())
+    }
 
     var body: some Scene {
         Window("DV3K Client", id: "main") {
@@ -33,8 +38,14 @@ struct DV3KClientApp: App {
                 .environment(model)
                 .onAppear { delegate.model = model }
         }
-        .defaultSize(width: 900, height: 640)
+        .defaultSize(width: 1240, height: 720)
         .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("About DV3K Client") { showAbout() }
+            }
+            CommandGroup(replacing: .help) {
+                Button("Log File Location...") { showLogFileLocation() }
+            }
             CommandGroup(after: .newItem) {
                 Button("Open Recordings Folder") {
                     let folder = AppModel.recordingsFolder
@@ -47,5 +58,37 @@ struct DV3KClientApp: App {
         Settings {
             SettingsView().environment(model)
         }
+    }
+}
+
+// The Linux About box's contents, in the standard About panel.
+@MainActor
+private func showAbout() {
+    let credits = NSMutableAttributedString(
+        string: "D-Star, DMR and YSF client for the ThumbDV (AMBE-3000).\n\nCopyright © 2026 ZL2MIM\n"
+            + "Licensed under the GNU General Public License v3.\n",
+        attributes: [.font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+                     .foregroundColor: NSColor.labelColor])
+    credits.append(NSAttributedString(
+        string: "github.com/keit/DV3000Client",
+        attributes: [.font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+                     .link: URL(string: "https://github.com/keit/DV3000Client")!]))
+    let centred = NSMutableParagraphStyle()
+    centred.alignment = .center
+    credits.addAttribute(.paragraphStyle, value: centred, range: NSRange(location: 0, length: credits.length))
+    NSApp.orderFrontStandardAboutPanel(options: [.applicationName: "DV3K Client", .credits: credits])
+    NSApp.activate()
+}
+
+// As on Linux, Help shows where the log is; here it can also show it in Finder.
+@MainActor
+private func showLogFileLocation() {
+    let alert = NSAlert()
+    alert.messageText = "Log File Location"
+    alert.informativeText = LogFile.url.path
+    alert.addButton(withTitle: "OK")
+    alert.addButton(withTitle: "Show in Finder")
+    if alert.runModal() == .alertSecondButtonReturn {
+        NSWorkspace.shared.activateFileViewerSelecting([LogFile.url])
     }
 }

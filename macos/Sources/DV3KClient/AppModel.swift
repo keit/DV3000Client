@@ -32,7 +32,31 @@ struct ReceivedHeader {
 
 // DV3KEvent::Kind (Swift doesn't import an enum nested in a C++ struct).
 private enum EventKind: Int32 {
-    case none = 0, log, rxHeader, rxMessage, txStart, txEnd, dmrHeader, linkLost
+    case none = 0, log, rxHeader, rxMessage, txStart, txEnd, dmrHeader, linkLost, ysfHeader
+}
+
+// One row of the YSF Last Heard (Linux columns: Time, Callsign, Via, DG-ID,
+// Mode), and what the display shows of the latest stream.
+struct YsfHeardEntry: Identifiable {
+    let id = UUID()
+    let start: Date
+    let callsign: String
+    let destination: String
+    let via: String
+    let dgId: Int     // -1 if unknown
+    let dataType: Int // YSF_DT_*: 2 DN, 3 VW, 0 V/D mode 1, 1 data
+
+    // How the Linux tab shows a stream's mode; only DN mode is played.
+    var modeText: String {
+        switch dataType {
+        case 2: "DN"
+        case 3: "VW (not played)"
+        case 0: "V/D 1 (not played)"
+        case 1: "data"
+        default: "?"
+        }
+    }
+    var dgIdText: String { dgId < 0 ? "?" : String(format: "%02d", dgId) }
 }
 
 // One row of the DMR Last Heard: Time, Callsign, Talkgroup (Linux columns).
@@ -51,6 +75,7 @@ final class AppModel {
 
     let settings = AppSettings()
     let dmr = DmrDirectory()
+    let ysf = YsfDirectory()
 
     // XLX/XRF reflectors (DExtra), then REF reflectors and DPlus gateways.
     private(set) var xlxReflectors: [Reflector] = []
@@ -85,6 +110,10 @@ final class AppModel {
     @ObservationIgnored private var receivingStart = Date.distantPast
     private(set) var lastHeard: [HeardEntry] = []
     private(set) var dmrHeard: [DmrHeardEntry] = []
+    private(set) var ysfHeard: [YsfHeardEntry] = []
+    // The latest YSF stream, for the display; back to none on connect and
+    // disconnect, like the Linux "Last received" box.
+    private(set) var lastYsfStream: YsfHeardEntry?
 
     // DMR (BrandMeister): what's subscribed -- the talkgroup box's target
     // once picked or keyed up to -- and Scan, which subscribes every
@@ -239,6 +268,8 @@ final class AppModel {
             return !settings.module.isEmpty && (settings.module != "*" || target.dplus)
         case .dmr:
             return settings.configured(settings.dmrNetwork)
+        case .ysf:
+            return ysf.reflector(named: settings.ysfReflector) != nil && settings.callsign.count >= 3
         }
     }
 
@@ -273,12 +304,18 @@ final class AppModel {
             return settings.callsign.count < 3 ? "Set your callsign in Settings first" : ""
         case .dmr:
             return settings.configured(settings.dmrNetwork) ? "" : "Set up a DMR network (ID, server, password) in Settings."
+        case .ysf:
+            return settings.callsign.count < 3 ? "Set your callsign in Settings first" : ""
         }
     }
 
     func connect() {
         if settings.mode == .dmr {
             connectBrandMeister()
+            return
+        }
+        if settings.mode == .ysf {
+            connectYsf()
             return
         }
         guard linkState == .idle, let target = reflector(named: settings.reflector) else { return }
@@ -390,6 +427,48 @@ final class AppModel {
         }
     }
 
+    // Links to a YSF reflector, as the Linux YSF tab does.
+    private func connectYsf() {
+        guard linkState == .idle, let target = ysf.reflector(named: settings.ysfReflector) else { return }
+        let thumbdv = settings.thumbdvTarget
+        let callsign = settings.callsign.uppercased()
+        let dgId = Int32(settings.ysfDgId)
+        let output = findDevice(settings.outputDevice, .output)
+        let input = findDevice(settings.inputDevice, .input)
+        let channel = settings.inputChannel
+
+        linkState = .connecting
+        linkedMode = .ysf
+        setStatus("Connecting to \(target.name)...")
+        let box = SessionBox()
+        self.box = box
+        resetSessionState()
+
+        Task {
+            let error = await Task.detached { () -> String in
+                // DN mode's AMBE+2 is at DMR's rate.
+                var error = String(box.session.openThumbDV(std.string(thumbdv), true))
+                if !error.isEmpty { return error }
+                error = String(box.session.connectYSF(std.string(target.host), Int32(target.port),
+                                                      std.string(target.name), std.string(callsign), dgId))
+                if !error.isEmpty { box.session.stop() }
+                return error
+            }.value
+            guard startAudio(box, error: error, output: output, input: input, channel: channel) else { return }
+            linkedReflector = target.name
+            linkState = .connected
+            connectedStatus = "Connected to \(target.name)"
+            setStatus(connectedStatus)
+            startPolling()
+        }
+    }
+
+    // The DG-ID box changed: the next transmission uses it, connected or not.
+    func setYsfDgId(_ dgId: Int) {
+        settings.ysfDgId = dgId
+        if linkState == .connected, linkedMode == .ysf { box?.session.setDgId(Int32(dgId)) }
+    }
+
     private func resetSessionState() {
         applyLevels()
         thumbdvSlow = false
@@ -404,6 +483,7 @@ final class AppModel {
         scanning = false
         scanSubscribed = []
         lastDmrCall = nil
+        lastYsfStream = nil
         listenOnly = false
     }
 
@@ -461,6 +541,7 @@ final class AppModel {
             scanning = false
             scanSubscribed = []
             lastDmrCall = nil
+            lastYsfStream = nil
             linkState = .idle
             setStatus(finalStatus ?? "Disconnected.", error: error)
         }
@@ -504,8 +585,11 @@ final class AppModel {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH-mm-ss"
-        let what = linkedMode == .dmr ? "DMR \(linkedNetwork.name)"
-            : "D-Star \(linkedReflector) \(linkedModule == "*" ? "all" : linkedModule)"
+        let what = switch linkedMode {
+        case .dmr: "DMR \(linkedNetwork.name)"
+        case .ysf: "YSF \(linkedReflector)"
+        case .dstar: "D-Star \(linkedReflector) \(linkedModule == "*" ? "all" : linkedModule)"
+        }
         let name = "\(formatter.string(from: Date())) \(what)"
             .replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
         let url = folder.appendingPathComponent(name + ".wav")
@@ -523,7 +607,11 @@ final class AppModel {
     // DMR also needs a target, and PTT is off while scanning (Linux).
     var canTransmit: Bool {
         guard linkState == .connected else { return false }
-        return linkedMode == .dstar ? !listenOnly : (!scanning && settings.dmrTalkgroup > 0)
+        switch linkedMode {
+        case .dstar: return !listenOnly
+        case .dmr: return !scanning && settings.dmrTalkgroup > 0
+        case .ysf: return true
+        }
     }
 
     func setPtt(_ on: Bool) {
@@ -688,7 +776,8 @@ final class AppModel {
         while true {
             let event = box.session.nextEvent()
             guard let kind = EventKind(rawValue: event.kind), kind != .none else { break }
-            log(String(event.text))
+            let text = String(event.text)
+            if !text.isEmpty { log(text) }
             switch kind {
             case .rxHeader:
                 let my = String(event.myCall), my2 = String(event.myCall2)
@@ -719,6 +808,15 @@ final class AppModel {
                 dmrHeard.insert(entry, at: 0)
                 lastDmrCall = entry
                 if dmrHeard.count > Self.maxLastHeard { dmrHeard.removeLast(dmrHeard.count - Self.maxLastHeard) }
+                receivingID = entry.id
+                receivingStart = entry.start
+            case .ysfHeader:
+                let entry = YsfHeardEntry(start: Date(), callsign: String(event.myCall),
+                                          destination: String(event.urCall), via: String(event.gateway),
+                                          dgId: Int(event.dgId), dataType: Int(event.dataType))
+                ysfHeard.insert(entry, at: 0)
+                if ysfHeard.count > Self.maxLastHeard { ysfHeard.removeLast(ysfHeard.count - Self.maxLastHeard) }
+                lastYsfStream = entry
                 receivingID = entry.id
                 receivingStart = entry.start
             case .linkLost:
@@ -921,6 +1019,24 @@ final class AppModel {
     func favouriteText(_ favourite: DmrFavourite) -> String {
         if favourite.id == 4000 && dmr.talkgroupName(4000) == nil { return "4000 — Disconnect" }
         return talkgroupText(favourite.id, privateCall: favourite.private)
+    }
+
+    // MARK: YSF favourites (reflector names, as on Linux)
+
+    var currentIsYsfFavourite: Bool { settings.ysfFavourites.contains(settings.ysfReflector) }
+
+    func toggleYsfFavourite() {
+        let name = settings.ysfReflector
+        guard !name.isEmpty else { return }
+        if currentIsYsfFavourite { removeYsfFavourite(name) } else { settings.ysfFavourites.append(name) }
+    }
+
+    func removeYsfFavourite(_ name: String) { settings.ysfFavourites.removeAll { $0 == name } }
+
+    // Not while connected: the picker belongs to the live link then.
+    func selectYsfFavourite(_ name: String) {
+        guard linkState == .idle else { return }
+        settings.ysfReflector = name
     }
 
     // MARK: Helpers

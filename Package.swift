@@ -39,6 +39,15 @@ let package = Package(
                 "macos/Bridge/dmr_fec/crs129.cpp",
                 "macos/Bridge/dmr_fec/ccrc.cpp",
                 "macos/Bridge/dmr_fec/cutils.cpp",
+                // YSF: our client and data-channel coding, and xlxd's FICH
+                // and voice-channel coders, symlinked next to the stand-in
+                // main.h that cysfutils.cpp includes from its own folder.
+                "src/ysf_client.cpp",
+                "src/ysf_dch.cpp",
+                "macos/Bridge/ysf_fec/cysfutils.cpp",
+                "macos/Bridge/ysf_fec/cysffich.cpp",
+                "macos/Bridge/ysf_fec/cysfconvolution.cpp",
+                "macos/Bridge/ysf_fec/cgolay24128.cpp",
                 "src/dmr_transport.cpp",
                 "src/sha256.cpp",
                 "src/wav_recorder.cpp",
@@ -52,6 +61,7 @@ let package = Package(
                 .headerSearchPath("third_party/serialDV"),
                 .headerSearchPath("src"),
                 .headerSearchPath("macos/Bridge/dmr_fec"),
+                .headerSearchPath("macos/Bridge/ysf_fec"),
                 .define("serialdv_STATIC"),
             ]
         ),

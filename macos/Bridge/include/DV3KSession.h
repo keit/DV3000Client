@@ -17,7 +17,7 @@
 // What nextEvent() hands the front end. text is always a ready-made log
 // line; the rest is filled in for the kinds that carry it.
 struct DV3KEvent {
-    enum Kind { None = 0, Log, RxHeader, RxMessage, TxStart, TxEnd, DmrHeader, LinkLost };
+    enum Kind { None = 0, Log, RxHeader, RxMessage, TxStart, TxEnd, DmrHeader, LinkLost, YsfHeader };
     int kind = None;
     std::string text;
     // RxHeader and RxMessage: the transmission's header fields, trimmed.
@@ -31,6 +31,12 @@ struct DV3KEvent {
     // DmrHeader: a received DMR call's source DMR ID and destination
     // (talkgroup, or our ID for a private call).
     unsigned srcId = 0, dstId = 0;
+    // YsfHeader: a received YSF stream -- the talking station in myCall,
+    // its destination ("ALL", a Wires-X room...) in urCall, plus the
+    // hotspot or repeater it came through, its data type (2 DN, 3 VW, 0 V/D
+    // mode 1, 1 data; only DN is played) and DG-ID (-1 if unknown).
+    std::string gateway;
+    int dataType = -1, dgId = -1;
 };
 
 class DV3KSession {
@@ -100,6 +106,23 @@ public:
     // Logs callsign in to the DPlus authentication server for its list of
     // REF reflectors and gateways ("name\taddress" lines). Blocks.
     static std::string fetchDPlusList(const std::string &callsign, std::string &error);
+
+    // Links to a YSF reflector (port 42000 usually), as the Linux YSF tab
+    // does: polls as callsign until it answers, then receives DN-mode
+    // streams and transmits DN mode whenever PTT is on. Open the ThumbDV
+    // with dmr true first: DN mode's AMBE+2 is DMR's rate. dgId (0-99) is
+    // the DG-ID to transmit with. name is for messages. Returns an error,
+    // or "".
+    std::string connectYSF(const std::string &host, int port, const std::string &name, const std::string &callsign,
+                           int dgId);
+
+    // The DG-ID for the next YSF transmission; any time while connected.
+    void setDgId(int dgId);
+
+    // The YSF reflector list (Pi-Star's YSF_Hosts.txt, plain HTTP), as
+    // "id;name;description;host;port;" lines, the format the Linux app
+    // caches. Blocks; on failure error is set and the result is empty.
+    static std::string fetchYsfReflectors(std::string &error);
 
     // Unlinks and closes everything. Safe to call more than once.
     void stop();

@@ -25,6 +25,7 @@
 #include "vocoder_pipeline.h"
 #include "wav_recorder.h"
 #include "xlx_directory.h"
+#include "ysf_client.h"
 
 namespace {
 
@@ -139,15 +140,19 @@ struct DV3KSession::Impl {
 
 
     // Declared in construction order; stop() tears them down in reverse.
-    // One of client (D-Star) and dmrLink (DMR) is live at a time; rewind
-    // is dmrLink when it's BrandMeister's Open DMR Terminal (subscriptions
-    // exist only there).
+    // One of client (D-Star), dmrLink (DMR) and ysfLink is live at a time;
+    // rewind is dmrLink when it's BrandMeister's Open DMR Terminal
+    // (subscriptions exist only there).
     std::unique_ptr<SerialDV::DVController> dv;
     std::unique_ptr<audio::VocoderPipeline> vocoder;
     std::unique_ptr<dstar::DStarTransport> client; // DExtra or DPlus
     std::string dplusList;
     std::unique_ptr<dmr::DmrTransport> dmrLink;
     dmr::rewind::RewindClient *rewind = nullptr;
+    std::unique_ptr<ysf::YsfClient> ysfLink;
+    volatile std::sig_atomic_t ysfRunning = 1; // YsfClient::run()'s flag
+    // A frame of silence, to fill out the last YSF frame of a transmission.
+    uint8_t ysfSilence[ysf::AMBE_FRAME_SIZE] = {};
     std::thread network;
     std::thread transmitter;
     std::atomic<bool> running{false};
@@ -305,6 +310,7 @@ struct DV3KSession::Impl {
         running = false;
         dextra::g_running = 0;
         dmr::g_running = 0;
+        ysfRunning = 0;
         if (transmitter.joinable()) transmitter.join(); // ends any transmission first
         if (network.joinable()) network.join();
         if (client) client->disconnect();
@@ -318,6 +324,8 @@ struct DV3KSession::Impl {
         subscriptions.clear();
         rewind = nullptr;
         dmrLink.reset();
+        if (ysfLink) ysfLink->disconnect();
+        ysfLink.reset();
         vocoder.reset(); // waits for what's in flight
         if (dv) dv->close();
         dv.reset();
@@ -325,6 +333,7 @@ struct DV3KSession::Impl {
         ptt = false;
         dextra::g_running = 1;
         dmr::g_running = 1;
+        ysfRunning = 1;
     }
 
     ~Impl() { stop(); }
@@ -609,6 +618,68 @@ std::string DV3KSession::connectHomebrew(const std::string &server, unsigned dmr
     }
     s.startDmr(std::move(client), "Logged in to " + server + " as repeater ID " + std::to_string(repeaterId));
     return {};
+}
+
+std::string DV3KSession::connectYSF(const std::string &host, int port, const std::string &name,
+                                    const std::string &callsign, int dgId) {
+    Impl &s = *m_impl;
+    if (!s.vocoder) return "ThumbDV is not open";
+    Impl *impl = m_impl.get();
+
+    static const short silentPcm[kFrame] = {};
+    s.vocoder->encode(silentPcm, [impl](const uint8_t *ambe) { std::memcpy(impl->ysfSilence, ambe, ysf::AMBE_FRAME_SIZE); });
+    s.vocoder->drain();
+
+    auto client = std::make_unique<ysf::YsfClient>();
+    client->setDgId(dgId);
+    client->setVoiceSink([impl](const uint8_t *ambe) {
+        impl->vocoder->decode(ambe, [impl](const short *pcm) { impl->receive(pcm); });
+    });
+    client->setStreamStartSink([impl](const ysf::StreamInfo &info) {
+        DV3KEvent event; // no text: YsfClient logs the stream itself
+        event.kind = DV3KEvent::YsfHeader;
+        event.myCall = info.source;
+        event.urCall = info.destination;
+        event.gateway = info.gateway;
+        event.dataType = info.dataType;
+        event.dgId = info.dgId;
+        impl->post(std::move(event));
+    });
+    s.ysfRunning = 1;
+    s.lastReceive = 0;
+    if (!client->open(host, port)) return "Failed to open network socket to " + host;
+    if (!client->link(callsign)) return "No answer from " + name + " (" + host + ":" + std::to_string(port) + ")";
+
+    s.ysfLink = std::move(client);
+    s.txBegin = [impl] { impl->ysfLink->beginTx(); };
+    s.txFrame = [impl](const uint8_t *ambe) { impl->ysfLink->sendVoice(ambe); };
+    s.txEnd = [impl] { impl->ysfLink->endTx(impl->ysfSilence); };
+    s.running = true;
+    // run() returning by itself means the reflector went silent for 30 s.
+    s.network = std::thread([impl]() {
+        impl->ysfLink->run(&impl->ysfRunning);
+        if (impl->running) impl->post("Link lost", DV3KEvent::LinkLost);
+    });
+    s.transmitter = std::thread([impl]() { impl->transmitLoop(); });
+    s.post("Linked to " + name + " (" + host + ":" + std::to_string(port) + ") as " + callsign);
+    return {};
+}
+
+void DV3KSession::setDgId(int dgId) {
+    if (m_impl->ysfLink) m_impl->ysfLink->setDgId(dgId);
+}
+
+std::string DV3KSession::fetchYsfReflectors(std::string &error) {
+    std::vector<ysf::ReflectorEntry> list;
+    error.clear();
+    if (!ysf::fetchReflectorList(list, error)) {
+        if (error.empty()) error = "Cannot fetch the YSF reflector list";
+        return {};
+    }
+    std::string out;
+    for (const auto &r : list)
+        out += r.id + ";" + r.name + ";" + r.description + ";" + r.host + ";" + std::to_string(r.port) + ";\n";
+    return out;
 }
 
 void DV3KSession::subscribe(unsigned id, bool privateCall) {

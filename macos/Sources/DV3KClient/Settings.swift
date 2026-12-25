@@ -51,8 +51,8 @@ final class AppSettings {
     // Reflector+module pairs, e.g. "XLX098 G", in the order added.
     var favourites: [String] { didSet { save("favourites", favourites) } }
 
-    // The mode switch: D-Star or DMR, picked again at launch.
-    enum Mode: String { case dstar, dmr }
+    // The mode switch: D-Star, DMR or YSF, picked again at launch.
+    enum Mode: String { case dstar, dmr, ysf }
     var mode: Mode { didSet { save("mode", mode.rawValue) } }
 
     // DMR, as the Linux Settings' DMR box: the DMR ID (0 = not set), shared
@@ -93,6 +93,19 @@ final class AppSettings {
     var dmrFavourites: [DmrFavourite] {
         get { dmrNetwork == .tgif ? tgifFavourites : bmFavourites }
         set { if dmrNetwork == .tgif { tgifFavourites = newValue } else { bmFavourites = newValue } }
+    }
+
+    // YSF, as the Linux YSF tab: the reflector picked last (by name),
+    // favourites (names, ysf_favourites.json), and the DG-ID last used on
+    // each reflector (ysf_dgids.json) -- not stored with favourites, since
+    // on reflectors with rooms only keying up moves you.
+    var ysfReflector: String { didSet { save("ysfReflector", ysfReflector) } }
+    var ysfFavourites: [String] { didSet { save("ysfFavourites", ysfFavourites) } }
+    var ysfDgIds: [String: Int] { didSet { save("ysfDgIds", ysfDgIds) } }
+    // The DG-ID box: the picked reflector's (00 until one is chosen).
+    var ysfDgId: Int {
+        get { ysfDgIds[ysfReflector] ?? 0 }
+        set { if !ysfReflector.isEmpty { ysfDgIds[ysfReflector] = newValue } }
     }
 
     // A network can be connected once the DMR ID, its server and its
@@ -153,6 +166,9 @@ final class AppSettings {
         dmrPrivateCall = d.bool(forKey: "dmrPrivateCall")
         bmFavourites = d.data(forKey: "dmrFavourites").flatMap { try? JSONDecoder().decode([DmrFavourite].self, from: $0) } ?? []
         tgifFavourites = d.data(forKey: "tgifFavourites").flatMap { try? JSONDecoder().decode([DmrFavourite].self, from: $0) } ?? []
+        ysfReflector = d.string(forKey: "ysfReflector") ?? ""
+        ysfFavourites = d.stringArray(forKey: "ysfFavourites") ?? []
+        ysfDgIds = d.dictionary(forKey: "ysfDgIds") as? [String: Int] ?? [:]
     }
 
     // Run as a bare executable (.build/debug/DV3KClient), the app has no

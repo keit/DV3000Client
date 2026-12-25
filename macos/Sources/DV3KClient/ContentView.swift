@@ -42,6 +42,7 @@ struct ControlsSidebar: View {
                 switch model.settings.mode {
                 case .dstar: DStarControls()
                 case .dmr: DmrControls()
+                case .ysf: YsfControls()
                 }
             }
             .padding(14)
@@ -54,17 +55,26 @@ struct ControlsSidebar: View {
             switch model.settings.mode {
             case .dstar: FavouritesList()
             case .dmr: DmrFavouritesList()
+            case .ysf: YsfFavouritesList()
             }
 
-            Text(model.settings.mode == .dmr ? model.dmr.talkgroupStatus : model.reflectorStatus)
+            Text(listStatus)
                 .font(.caption).foregroundStyle(.secondary)
                 .lineLimit(2)
                 .padding(.horizontal, 14).padding(.vertical, 8)
         }
     }
+
+    private var listStatus: String {
+        switch model.settings.mode {
+        case .dstar: model.reflectorStatus
+        case .dmr: model.dmr.talkgroupStatus
+        case .ysf: model.ysf.status
+        }
+    }
 }
 
-// D-STAR / DMR / YSF, locked while connected. YSF isn't on the Mac yet.
+// D-STAR / DMR / YSF, locked while connected.
 struct ModeSwitch: View {
     @Environment(AppModel.self) private var model
 
@@ -77,12 +87,12 @@ struct ModeSwitch: View {
             })) {
             Text("D-STAR").tag(AppSettings.Mode.dstar.rawValue)
             Text("DMR").tag(AppSettings.Mode.dmr.rawValue)
-            Text("YSF").tag("ysf")
+            Text("YSF").tag(AppSettings.Mode.ysf.rawValue)
         }
         .pickerStyle(.segmented)
         .labelsHidden()
         .disabled(model.linkState != .idle)
-        .help(model.linkState == .idle ? "YSF isn't in the Mac app yet" : "Disconnect to change mode")
+        .help(model.linkState == .idle ? "" : "Disconnect to change mode")
     }
 }
 
@@ -243,6 +253,74 @@ struct DmrControls: View {
                 .disabled(!connected || model.subscribedId == 0 || !model.isBrandMeister)
                 .help(model.isBrandMeister ? "Stop receiving the current subscription"
                                            : "On TGIF, transmit to 4000 to stop receiving")
+        }
+    }
+}
+
+// The Linux YSF tab's controls: reflector, the DG-ID to transmit with
+// (remembered per reflector; changeable while connected) and Connect.
+struct YsfControls: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let settings = model.settings
+        Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
+            GridRow {
+                Text("Reflector:").gridColumnAlignment(.trailing)
+                YsfReflectorPicker().disabled(model.linkState != .idle)
+            }
+            GridRow {
+                Text("DG-ID:")
+                HStack(spacing: 6) {
+                    Picker("DG-ID:", selection: Binding(get: { settings.ysfDgId }, set: { model.setYsfDgId($0) })) {
+                        ForEach(0 ... 99, id: \.self) { Text(String(format: "%02d", $0)).tag($0) }
+                    }
+                    .labelsHidden()
+                    .frame(width: 70)
+                    .help("""
+                        DG-ID for your transmissions (00-99). On reflectors with rooms, such as YCS servers \
+                        and JAPANLINK, it picks the room: your next transmission moves you to it.
+                        """)
+                    Spacer()
+                    FavouriteStar(on: model.currentIsYsfFavourite, enabled: !settings.ysfReflector.isEmpty) {
+                        model.toggleYsfFavourite()
+                    }
+                }
+            }
+        }
+        ConnectButton()
+    }
+}
+
+// YSF favourites: reflector names, as on Linux. Picking one loads it.
+struct YsfFavouritesList: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let favourites = model.settings.ysfFavourites
+        List(selection: Binding<String?>(
+            get: { favourites.contains(model.settings.ysfReflector) ? model.settings.ysfReflector : nil },
+            set: { if let name = $0 { model.selectYsfFavourite(name) } })) {
+            ForEach(favourites, id: \.self) { name in
+                Label(name, systemImage: "star.fill")
+                    .tag(name)
+                    .help(model.ysf.reflector(named: name)?.description ?? "Not in the reflector list")
+                    .contextMenu {
+                        Button("Remove from favourites") { model.removeYsfFavourite(name) }
+                    }
+            }
+        }
+        .listStyle(.sidebar)
+        .overlay {
+            if favourites.isEmpty {
+                Text("Pick a reflector, then click ☆ to add it here.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center).padding()
+            }
+        }
+        .onDeleteCommand {
+            let name = model.settings.ysfReflector
+            if favourites.contains(name) { model.removeYsfFavourite(name) }
         }
     }
 }
@@ -485,6 +563,39 @@ struct ReflectorPicker: View {
     }
 }
 
+// The YSF reflector box: search by name, number or description, as the
+// Linux YSF tab's completer does (e.g. America, 03073, Parrot).
+struct YsfReflectorPicker: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let name = model.settings.ysfReflector
+        let all = model.ysf.reflectors
+        SearchPicker(
+            selection: name,
+            placeholder: "Select reflector...",
+            searchPrompt: "Search YSF reflectors (e.g. America, 03073, Parrot)...",
+            help: model.ysf.reflector(named: name).map { "\($0.description) (\($0.number))" } ?? "",
+            rows: { query in
+                ysfMatches(all, query).map {
+                    PickRow(id: $0.name, title: $0.name, trailing: $0.number, subtitle: $0.description)
+                }
+            },
+            currentID: name,
+            footer: { query, count in query.isEmpty ? model.ysf.status : "\(count) of \(all.count) reflectors" },
+            onPick: { model.settings.ysfReflector = $0.id })
+    }
+}
+
+func ysfMatches(_ reflectors: [YsfReflector], _ search: String) -> [YsfReflector] {
+    let query = search.trimmingCharacters(in: .whitespaces)
+    guard !query.isEmpty else { return reflectors }
+    return reflectors.filter {
+        $0.name.localizedCaseInsensitiveContains(query) || $0.number.contains(query)
+            || $0.description.localizedCaseInsensitiveContains(query)
+    }
+}
+
 // The talkgroup box: search the BrandMeister directory by number or name,
 // or type any number and press Return (a talkgroup needn't be listed, and
 // a private call's target is a DMR ID).
@@ -615,7 +726,7 @@ struct DisplayPanel: View {
              : [Color(red: 0.94, green: 0.96, blue: 0.98), Color(red: 0.87, green: 0.91, blue: 0.95)]
     }
 
-    private var isDmr: Bool { model.settings.mode == .dmr }
+    private var mode: AppSettings.Mode { model.settings.mode }
     private var receiving: Bool { model.receivingID != nil }
 
     var body: some View {
@@ -624,14 +735,18 @@ struct DisplayPanel: View {
             HStack {
                 Lamp(label: "RX", on: receiving, color: .green)
                 Spacer()
-                Text(isDmr ? "DMR" : "D-STAR").font(.system(size: 22, weight: .bold)).foregroundStyle(accent)
+                Text(modeTitle).font(.system(size: 22, weight: .bold)).foregroundStyle(accent)
                 Spacer()
                 Lamp(label: "TX", on: transmitting, color: .orange)
             }
             .padding(.bottom, 12)
             line
 
-            if isDmr { dmrFields } else { dstarFields }
+            switch mode {
+            case .dstar: dstarFields
+            case .dmr: dmrFields
+            case .ysf: ysfFields
+            }
 
             Spacer(minLength: 14)
             StatusTile()
@@ -694,6 +809,59 @@ struct DisplayPanel: View {
                     .font(.system(size: 17, weight: .medium)).textSelection(.enabled)
             }
         }
+    }
+
+    private var modeTitle: String {
+        switch mode {
+        case .dstar: "D-STAR"
+        case .dmr: "DMR"
+        case .ysf: "YSF"
+        }
+    }
+
+    // YSF: the reflector, then the latest stream (the Linux "Last
+    // received" box: Callsign, To, Via, Mode, DG-ID).
+    @ViewBuilder private var ysfFields: some View {
+        let stream = model.lastYsfStream
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            fieldLabel("Reflector:")
+            Text(ysfLinkText).font(.system(size: 24, weight: .semibold, design: .monospaced))
+                .foregroundStyle(model.linkState == .connected ? .primary : .secondary)
+                .lineLimit(1).minimumScaleFactor(0.6)
+        }
+        .padding(.vertical, 12)
+        line
+
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            fieldLabel("From:")
+            Text(stream?.callsign ?? "—")
+                .font(.system(size: 52, weight: .bold, design: .monospaced))
+                .foregroundStyle(receiving ? talking : .primary)
+                .lineLimit(1).minimumScaleFactor(0.5)
+                .textSelection(.enabled)
+        }
+        .padding(.top, 10)
+        Text(stream.map { "\(Self.time.string(from: $0.start))  •  YSF" } ?? " ")
+            .font(.system(size: 17, weight: .medium).monospacedDigit())
+            .foregroundStyle(.secondary)
+            .padding(.bottom, 12)
+
+        Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 8) {
+            GridRow {
+                fieldLabel("To:"); value(stream.map { $0.destination.isEmpty ? "—" : $0.destination } ?? "—")
+                fieldLabel("Mode:"); value(stream?.modeText ?? "—")
+            }
+            GridRow {
+                fieldLabel("Via:"); value(stream.map { $0.via.isEmpty ? "—" : $0.via } ?? "—")
+                fieldLabel("DG-ID:"); value(stream?.dgIdText ?? "—")
+            }
+        }
+    }
+
+    private var ysfLinkText: String {
+        let name = model.linkState == .connected ? model.linkedReflector : model.settings.ysfReflector
+        guard !name.isEmpty else { return "—" }
+        return model.ysf.reflector(named: name).map { "\(name)  (\($0.number))" } ?? name
     }
 
     // The subscription while connected, otherwise the talkgroup box.
@@ -866,7 +1034,11 @@ struct LastHeardPane: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Last Heard").font(.headline).padding(.horizontal, 4)
             Group {
-                if model.settings.mode == .dmr { DmrLastHeardTable() } else { LastHeardTable() }
+                switch model.settings.mode {
+                case .dstar: LastHeardTable()
+                case .dmr: DmrLastHeardTable()
+                case .ysf: YsfLastHeardTable()
+                }
             }
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.12), lineWidth: 1))
@@ -1015,6 +1187,35 @@ struct DmrLastHeardTable: View {
             if let id = ids.first, let entry = model.dmrHeard.first(where: { $0.id == id }) { model.replyOn(entry) }
         }
         .help("Double-click a call to reply on its talkgroup")
+        .frame(minHeight: 140)
+    }
+}
+
+// The Linux YSF columns: Time, Callsign, Via, DG-ID, Mode.
+struct YsfLastHeardTable: View {
+    @Environment(AppModel.self) private var model
+
+    private static let time: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    var body: some View {
+        // Five columns in a narrow pane: fixed widths for the short ones,
+        // and Mode takes what's left.
+        Table(model.ysfHeard) {
+            TableColumn("Time") { Text(Self.time.string(from: $0.start)).monospacedDigit() }
+                .width(64)
+            TableColumn("Callsign") { Text($0.callsign).font(.body.monospaced()) }
+                .width(min: 60, ideal: 80, max: 120)
+            TableColumn("Via") { Text($0.via).font(.body.monospaced()) }
+                .width(min: 60, ideal: 80, max: 120)
+            TableColumn("DG-ID") { Text($0.dgIdText).monospacedDigit() }
+                .width(44)
+            TableColumn("Mode") { Text($0.modeText) }
+                .width(min: 40)
+        }
         .frame(minHeight: 140)
     }
 }

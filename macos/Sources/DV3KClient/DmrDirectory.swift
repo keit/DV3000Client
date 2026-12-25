@@ -29,8 +29,10 @@ struct BrandMeisterMaster: Hashable, Sendable {
 final class DmrDirectory {
     private(set) var talkgroups: [Talkgroup] = DmrDirectory.fallback
     private(set) var masters: [BrandMeisterMaster] = []
-    @ObservationIgnored private var talkgroupNames: [Int: String] = [:]
-    @ObservationIgnored private var callsigns: [Int: String] = [:]
+    // Observed, so favourites and Last Heard drawn before a list loads
+    // pick up the names when it does.
+    private var talkgroupNames: [Int: String] = [:]
+    private var callsigns: [Int: String] = [:]
     private(set) var talkgroupStatus = ""
 
     // Enough to search before the first fetch lands, as on Linux.

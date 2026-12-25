@@ -115,11 +115,14 @@ private:
     // per session across subscriptions (measured), so whichever call it
     // picks plays. Leaving scan unsubscribes them and puts the talkgroup of
     // the last call heard (or one double-clicked in Last Heard) in the
-    // talkgroup box, subscribed, ready to reply. Kept a separate mode rather
+    // talkgroup box, subscribed, ready to reply -- or, if no call came in on
+    // a scanned talkgroup, restores whatever was subscribed before the scan
+    // (nothing, if nothing was). Kept a separate mode rather
     // than scanning around a QSO: while scanning, BrandMeister could pass
     // another talkgroup's call over your QSO partner's reply.
     std::vector<uint32_t> monitoredTalkgroups() const;
     void startScan();
+    // talkgroup 0: back to the subscription from before the scan.
     void stopScanOn(uint32_t talkgroup);
     void updateScanButtonEnabled();
 
@@ -199,7 +202,14 @@ private:
     QPushButton *m_scanButton = nullptr;
     bool m_scanning = false;
     std::vector<uint32_t> m_scanSubscribed;  // what startScan() subscribed to
-    uint32_t m_lastHeardTalkgroup = 0;       // destination of the last call heard
+    // The last call heard during this scan on a scanned talkgroup (0 =
+    // none yet) -- not a private call to us, or a call from before the
+    // scan, which Scan off would otherwise land on.
+    uint32_t m_lastHeardTalkgroup = 0;
+    // What was subscribed when the scan started, restored if it ends with
+    // no call heard.
+    uint32_t m_preScanTalkgroup = 0;
+    bool m_preScanPrivate = false;
     QListWidget *m_favouritesList;
     AudioLevelsPanel *m_audioLevels;
     // Fetched once in the background at construction (see

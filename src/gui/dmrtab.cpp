@@ -208,7 +208,7 @@ DmrTab::DmrTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(paren
                 m_rewindClient->unsubscribe(id, dmr::rewind::SessionType::GroupVoice);
                 m_scanSubscribed.erase(it);
             }
-            if (m_scanSubscribed.empty()) stopScanOn(0);
+            if (m_scanSubscribed.empty()) stopScanOn(m_lastHeardTalkgroup);
             else startScan(); // refreshes the label
         }
         updateScanButtonEnabled();
@@ -790,7 +790,10 @@ void DmrTab::addLastHeardEntry(uint32_t srcId, uint32_t dstId) {
     auto *tgItem = new QTableWidgetItem(displayTalkgroup(dstId));
     tgItem->setData(Qt::UserRole, dstId);
     m_lastHeardTable->setItem(0, 2, tgItem);
-    m_lastHeardTalkgroup = dstId;
+    // Only a call on a scanned talkgroup during the scan is somewhere Scan
+    // off should go.
+    if (m_scanning && std::find(m_scanSubscribed.begin(), m_scanSubscribed.end(), dstId) != m_scanSubscribed.end())
+        m_lastHeardTalkgroup = dstId;
 
     constexpr int kMaxLastHeardRows = 100;
     while (m_lastHeardTable->rowCount() > kMaxLastHeardRows) {
@@ -920,7 +923,11 @@ void DmrTab::updateScanButtonEnabled() {
 void DmrTab::startScan() {
     if (!m_rewindClient) return;
     if (!m_scanning) {
-        // Scanning replaces the single subscription.
+        // Scanning replaces the single subscription, put back if the scan
+        // ends with nothing heard.
+        m_preScanTalkgroup = m_subscribedTalkgroup;
+        m_preScanPrivate = m_subscribedPrivate;
+        m_lastHeardTalkgroup = 0;
         if (m_subscribedTalkgroup != 0) {
             m_rewindClient->unsubscribe(m_subscribedTalkgroup, m_subscribedPrivate ? dmr::rewind::SessionType::PrivateVoice
                                                                                      : dmr::rewind::SessionType::GroupVoice);
@@ -958,10 +965,21 @@ void DmrTab::stopScanOn(uint32_t talkgroup) {
         m_talkgroupCombo->lineEdit()->setText(displayTalkgroup(talkgroup));
     }
     if (wasScanning) {
-        std::fprintf(stderr, "dmrtab: scan stopped, back to TG %u\n", currentTalkgroupId());
-        // Back to the single subscription: the talkgroup box's.
-        if (m_connected) resubscribeIfOpenTerminal();
+        if (talkgroup != 0) {
+            // Back to the single subscription: the talkgroup box's.
+            if (m_connected) resubscribeIfOpenTerminal();
+        } else if (m_rewindClient && m_preScanTalkgroup != 0) {
+            // Nothing heard: what was subscribed before the scan, whatever
+            // the box says now.
+            m_rewindClient->subscribe(m_preScanTalkgroup, m_preScanPrivate ? dmr::rewind::SessionType::PrivateVoice
+                                                                           : dmr::rewind::SessionType::GroupVoice);
+            m_subscribedTalkgroup = m_preScanTalkgroup;
+            m_subscribedPrivate = m_preScanPrivate;
+            setActiveSubscription(m_preScanTalkgroup, m_preScanPrivate);
+        }
         if (m_subscribedTalkgroup == 0) setActiveSubscription(0, false);
+        std::fprintf(stderr, "dmrtab: scan stopped, subscribed to %u\n", m_subscribedTalkgroup);
+        updateUnsubscribeButtonEnabled();
     }
     updatePttButtonEnabled();
     updateScanButtonEnabled();

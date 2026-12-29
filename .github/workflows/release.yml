@@ -1,5 +1,7 @@
 # Builds the .deb and AppImage for x86_64 and aarch64 (Raspberry Pi),
-# installs/runs them on clean Debian and Ubuntu images,
+# installs/runs them on clean Debian and Ubuntu images, builds the macOS
+# app (Apple Silicon, signed ad hoc -- there's no paid Developer ID, so it
+# isn't notarized),
 # and -- for a pushed vX.Y.Z or vX.Y.Z-rc.N tag -- uploads them to a
 # *draft* GitHub release (a pre-release for an -rc tag)
 # along with SHA256SUMS and a source tarball that includes the submodules
@@ -121,6 +123,46 @@ jobs:
             build/DV3KClient-${{ matrix.arch }}.AppImage
           if-no-files-found: error
 
+  # The macOS app, zipped. Apple Silicon only: the runner is arm64 and the
+  # build is native.
+  build-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 0 # the app's build number is the commit count
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Build and zip the app
+        env:
+          SIGN_IDENTITY: '-'
+        run: macos/build-app.sh --zip
+
+      # Not launched (it's a GUI app that would wait for a window server);
+      # checks what can go wrong without one: the signature, the
+      # architecture, the version and that the bundled data is in place.
+      - name: Check the app
+        run: |
+          app=".build/app/DV3K Client.app"
+          codesign --verify --strict --verbose=2 "$app"
+          codesign -d --entitlements - "$app"
+          lipo -info "$app/Contents/MacOS/DV3KClient"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"
+          test -s "$app/Contents/Resources/DExtra_Hosts.txt"
+          test -s "$app/Contents/Resources/AppIcon.icns"
+          otool -L "$app/Contents/MacOS/DV3KClient"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-macos
+          path: .build/app/DV3KClient-macOS-arm64.zip
+          if-no-files-found: error
+
   # Installs each .deb with apt on clean images of every release it's meant
   # to support, so a dependency that only resolves on the build image shows
   # up here rather than on a user's machine.
@@ -166,7 +208,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, test-deb]
+    needs: [build, build-macos, test-deb]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

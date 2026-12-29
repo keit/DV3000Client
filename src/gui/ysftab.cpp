@@ -5,8 +5,8 @@
 #include <QCompleter>
 #include <QDir>
 #include <QFile>
-#include <QFormLayout>
-#include <QGroupBox>
+#include <QFrame>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QJsonArray>
@@ -21,10 +21,12 @@
 #include <QPushButton>
 #include <QShortcut>
 #include <QSplitter>
+#include <QStackedWidget>
 #include <QStandardPaths>
 #include <QTableWidget>
 #include <QTime>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 #include <cstring>
@@ -36,9 +38,9 @@
 #include "ysfreflectormodel.h"
 
 namespace {
-const char *kConnectedButtonStyle = "background-color: #4CAF50; color: white;";
-const char *kErrorButtonStyle = "background-color: #f44336; color: white;";
 const char *kSendingButtonStyle = "background-color: #ff9800; color: white;";
+
+constexpr int kFavouriteNameRole = Qt::UserRole;
 
 QString dgIdText(int dgId) { return QString("%1").arg(dgId, 2, 10, QChar('0')); }
 
@@ -69,24 +71,24 @@ QString modeText(int dataType) {
 YsfTab::YsfTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(parent), m_settings(settings) {
     m_model = new YsfReflectorModel(this);
     connect(m_model, &YsfReflectorModel::refreshFailed, this,
-            [this](const QString &error) { m_statusLabel->setText("Reflector list: " + error); });
+            [this](const QString &error) { setListStatus("Reflector list: " + error); });
 
-    // Editable combo box with a completer, as on the D-Star tab: typing
+    // Editable combo box with a completer, as on the D-Star page: typing
     // narrows a popup of matches.
     m_reflectorCombo = new QComboBox;
     m_reflectorCombo->setEditable(true);
     m_reflectorCombo->setInsertPolicy(QComboBox::NoInsert);
     m_reflectorCombo->setModel(m_model);
     m_reflectorCombo->setCurrentIndex(-1);
-    m_reflectorCombo->lineEdit()->setPlaceholderText("Search YSF reflectors (e.g. America, 03073, Parrot)...");
+    m_reflectorCombo->lineEdit()->setPlaceholderText("Search (e.g. America, 03073)...");
+    m_reflectorCombo->setToolTip("Search YSF reflectors by name, number or description (e.g. America, 03073, Parrot)");
+    m_reflectorCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_reflectorCombo->setMinimumContentsLength(8);
+    m_reflectorCombo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     m_reflectorCombo->setStyleSheet(theme::contentBackground("QComboBox QAbstractItemView"));
 
     // A list refresh resets the combo box: keep what was picked.
-    connect(m_model, &QAbstractItemModel::modelAboutToBeReset, this, [this] {
-        int row = selectedRow();
-        m_pickBeforeReset =
-            row >= 0 ? m_model->data(m_model->index(row, 0), YsfReflectorModel::NameRole).toString() : QString();
-    });
+    connect(m_model, &QAbstractItemModel::modelAboutToBeReset, this, [this] { m_pickBeforeReset = selectedName(); });
     connect(m_model, &QAbstractItemModel::modelReset, this, [this] {
         m_reflectorCombo->setCurrentIndex(-1);
         for (int row = 0; !m_pickBeforeReset.isEmpty() && row < m_model->rowCount(); row++) {
@@ -105,6 +107,8 @@ YsfTab::YsfTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(paren
     completer->setFilterMode(Qt::MatchContains);
     completer->setCompletionMode(QCompleter::PopupCompletion);
     completer->popup()->setStyleSheet(theme::contentBackground("QAbstractItemView"));
+    // Wider than the sidebar's field, so names and descriptions fit.
+    completer->popup()->setMinimumWidth(420);
     m_reflectorCombo->setCompleter(completer);
     connect(m_reflectorCombo->lineEdit(), &QLineEdit::textChanged, this, &YsfTab::updateConnectButtonEnabled);
     connect(m_reflectorCombo, &QComboBox::currentIndexChanged, this, &YsfTab::updateConnectButtonEnabled);
@@ -130,7 +134,7 @@ YsfTab::YsfTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(paren
         if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(QJsonDocument(m_dgIds).toJson(QJsonDocument::Indented));
     });
 
-    m_connectButton = new QPushButton("Connect");
+    m_connectButton = new ConnectButton;
     connect(m_connectButton, &QPushButton::clicked, this, [this] {
         if (m_busy) return;
         if (m_connected) startDisconnect();
@@ -144,24 +148,55 @@ YsfTab::YsfTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(paren
         m_pttActive.store(sending);
         m_pttButton->setText(sending ? "Sending (click to stop)" : "PTT to send");
         m_pttButton->setStyleSheet(sending ? kSendingButtonStyle : "");
+        m_display->setTransmitting(sending);
     });
 
-    m_statusLabel = new QLabel("Disconnected.");
-    m_statusLabel->setStyleSheet(theme::statusLabelStyle());
-    m_statusLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    // ---- The display: the reflector, then the latest stream (kept after
+    // it ends, like a radio's display), and the status tile.
+    m_display = new DisplayPanel("YSF");
+    m_linkLabel = m_display->value(1.6, true);
+    m_sourceLabel = m_display->value(3.4, true);
+    m_timeLabel = m_display->secondary(1.15);
+    m_destinationLabel = m_display->value();
+    m_gatewayLabel = m_display->value();
+    m_modeLabel = m_display->value();
+    m_dgIdLabel = m_display->value();
 
-    m_sourceLabel = new QLabel("—");
-    m_destinationLabel = new QLabel("—");
-    m_gatewayLabel = new QLabel("—");
-    m_modeLabel = new QLabel("—");
-    m_dgIdLabel = new QLabel("—");
-    auto *headerBox = new QGroupBox("Last received");
-    auto *headerForm = new QFormLayout(headerBox);
-    headerForm->addRow("Callsign:", m_sourceLabel);
-    headerForm->addRow("To:", m_destinationLabel);
-    headerForm->addRow("Via:", m_gatewayLabel);
-    headerForm->addRow("Mode:", m_modeLabel);
-    headerForm->addRow("DG-ID:", m_dgIdLabel);
+    auto *linkRow = new QHBoxLayout;
+    linkRow->setSpacing(12);
+    linkRow->addWidget(m_display->fieldLabel("Reflector:"));
+    linkRow->addWidget(m_linkLabel, 1);
+    // A grid, for its baseline alignment: label and callsign differ in size.
+    auto *fromRow = new QGridLayout;
+    fromRow->setHorizontalSpacing(12);
+    fromRow->addWidget(m_display->fieldLabel("From:"), 0, 0, Qt::AlignBaseline);
+    fromRow->addWidget(m_sourceLabel, 0, 1, Qt::AlignBaseline);
+    fromRow->setColumnStretch(1, 1);
+
+    auto *grid = new QGridLayout;
+    grid->setHorizontalSpacing(14);
+    grid->setVerticalSpacing(8);
+    grid->addWidget(m_display->fieldLabel("To:"), 0, 0);
+    grid->addWidget(m_destinationLabel, 0, 1);
+    grid->addWidget(m_display->fieldLabel("Mode:"), 0, 2);
+    grid->addWidget(m_modeLabel, 0, 3);
+    grid->addWidget(m_display->fieldLabel("Via:"), 1, 0);
+    grid->addWidget(m_gatewayLabel, 1, 1);
+    grid->addWidget(m_display->fieldLabel("DG-ID:"), 1, 2);
+    grid->addWidget(m_dgIdLabel, 1, 3);
+    grid->setColumnStretch(1, 1);
+    grid->setColumnStretch(3, 1);
+
+    QVBoxLayout *fields = m_display->fieldsLayout();
+    fields->addSpacing(4);
+    fields->addLayout(linkRow);
+    fields->addSpacing(4);
+    fields->addWidget(m_display->line());
+    fields->addSpacing(6);
+    fields->addLayout(fromRow);
+    fields->addWidget(m_timeLabel);
+    fields->addSpacing(8);
+    fields->addLayout(grid);
 
     m_lastHeardTable = new QTableWidget(0, 5);
     m_lastHeardTable->setHorizontalHeaderLabels({"Time", "Callsign", "Via", "DG-ID", "Mode"});
@@ -176,61 +211,135 @@ YsfTab::YsfTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(paren
     m_lastHeardTable->horizontalHeader()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
     m_lastHeardTable->setStyleSheet(theme::contentBackground("QTableWidget"));
 
-    m_addFavouriteButton = new QPushButton("Add to favourites");
-    m_addFavouriteButton->setEnabled(false);
-    connect(m_addFavouriteButton, &QPushButton::clicked, this, [this] {
-        int row = selectedRow();
-        if (row < 0) return;
-        addFavouriteItem(m_model->data(m_model->index(row, 0), YsfReflectorModel::NameRole).toString());
+    // ---- Favourites: reflector names. The star adds or removes the
+    // picked reflector.
+    m_favouriteStar = new FavouriteStar;
+    m_favouriteStar->setEnabled(false);
+    connect(m_favouriteStar, &QToolButton::clicked, this, [this] {
+        QString name = selectedName();
+        if (name.isEmpty()) return;
+        for (int i = 0; i < m_favouritesList->count(); i++) {
+            QListWidgetItem *item = m_favouritesList->item(i);
+            if (item->data(kFavouriteNameRole).toString() == name) {
+                removeFavouriteItem(item);
+                return;
+            }
+        }
+        addFavouriteItem(name);
         saveFavourites();
-        updateAddFavouriteEnabled();
+        updateFavouriteStar();
     });
+
     m_favouritesList = new QListWidget;
     m_favouritesList->setStyleSheet(theme::contentBackground("QListWidget"));
-    auto applyFavourite = [this](QListWidgetItem *item) { selectFavourite(item->text()); };
+    auto applyFavourite = [this](QListWidgetItem *item) { selectFavourite(item->data(kFavouriteNameRole).toString()); };
     connect(m_favouritesList, &QListWidget::itemClicked, this, applyFavourite);
     connect(m_favouritesList, &QListWidget::itemActivated, this, applyFavourite);
-    auto removeFavourite = [this](QListWidgetItem *item) {
-        delete m_favouritesList->takeItem(m_favouritesList->row(item));
-        saveFavourites();
-        updateAddFavouriteEnabled();
-    };
     m_favouritesList->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(m_favouritesList, &QListWidget::customContextMenuRequested, this, [this, removeFavourite](const QPoint &pos) {
+    connect(m_favouritesList, &QListWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
         QListWidgetItem *item = m_favouritesList->itemAt(pos);
         if (!item) return;
         QMenu menu;
         QAction *remove = menu.addAction("Remove from favourites");
-        if (menu.exec(m_favouritesList->viewport()->mapToGlobal(pos)) == remove) removeFavourite(item);
+        if (menu.exec(m_favouritesList->viewport()->mapToGlobal(pos)) == remove) removeFavouriteItem(item);
     });
     auto *deleteShortcut = new QShortcut(QKeySequence::Delete, m_favouritesList);
     deleteShortcut->setContext(Qt::WidgetShortcut);
-    connect(deleteShortcut, &QShortcut::activated, this, [this, removeFavourite] {
-        if (QListWidgetItem *item = m_favouritesList->currentItem()) removeFavourite(item);
+    connect(deleteShortcut, &QShortcut::activated, this, [this] {
+        if (QListWidgetItem *item = m_favouritesList->currentItem()) removeFavouriteItem(item);
     });
 
-    auto *favouriteRow = new QHBoxLayout;
-    favouriteRow->addWidget(new QLabel("DG-ID:"));
-    favouriteRow->addWidget(m_dgIdBox);
-    favouriteRow->addStretch();
-    favouriteRow->addWidget(m_addFavouriteButton);
+    auto *emptyHint = new QLabel("Pick a reflector, then click \u2606 to add it here.");
+    emptyHint->setWordWrap(true);
+    emptyHint->setAlignment(Qt::AlignCenter);
+    emptyHint->setEnabled(false); // the style's dimmed text
+    emptyHint->setMargin(12);
+    m_favouritesStack = new QStackedWidget;
+    m_favouritesStack->addWidget(m_favouritesList);
+    m_favouritesStack->addWidget(emptyHint);
+    auto showHintWhenEmpty = [this] { m_favouritesStack->setCurrentIndex(m_favouritesList->count() ? 0 : 1); };
+    connect(m_favouritesList->model(), &QAbstractItemModel::rowsInserted, this, showHintWhenEmpty);
+    connect(m_favouritesList->model(), &QAbstractItemModel::rowsRemoved, this, showHintWhenEmpty);
+    m_favouritesStack->setCurrentIndex(1);
 
-    auto *bottomRow = new QHBoxLayout;
-    bottomRow->addWidget(m_connectButton);
-    bottomRow->addWidget(m_statusLabel, 1);
+    m_listStatus = new QLabel;
+    m_listStatus->setWordWrap(true);
+    m_listStatus->setEnabled(false);
+    m_listStatus->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_listStatus->hide();
 
-    auto *layout = new QVBoxLayout;
+    // ---- Left: the controls.
+    auto *pickers = new QGridLayout;
+    pickers->setHorizontalSpacing(8);
+    pickers->setVerticalSpacing(10);
+    pickers->addWidget(new QLabel("Reflector:"), 0, 0, Qt::AlignRight);
+    pickers->addWidget(m_reflectorCombo, 0, 1);
+    auto *dgIdRow = new QHBoxLayout;
+    dgIdRow->setSpacing(6);
+    dgIdRow->addWidget(m_dgIdBox);
+    dgIdRow->addStretch();
+    dgIdRow->addWidget(m_favouriteStar);
+    pickers->addWidget(new QLabel("DG-ID:"), 1, 0, Qt::AlignRight);
+    pickers->addLayout(dgIdRow, 1, 1);
+    pickers->setColumnStretch(1, 1);
+
     m_modeSwitchSlot = new QVBoxLayout;
-    m_modeSwitchSlot->setContentsMargins(0, 0, 0, 6);
-    layout->addLayout(m_modeSwitchSlot);
-    layout->addWidget(m_reflectorCombo);
-    layout->addLayout(favouriteRow);
-    layout->addLayout(bottomRow);
-    layout->addWidget(new QLabel("Favourites:"));
-    layout->addWidget(m_favouritesList, 1);
-    layout->addWidget(headerBox);
+    m_modeSwitchSlot->setContentsMargins(0, 0, 0, 0);
 
-    m_audioLevels = new AudioLevelsPanel;
+    auto *controls = new QVBoxLayout;
+    controls->setContentsMargins(14, 14, 14, 14);
+    controls->setSpacing(14);
+    controls->addLayout(m_modeSwitchSlot);
+    controls->addLayout(pickers);
+    controls->addWidget(m_connectButton);
+
+    auto *divider = new QFrame;
+    divider->setFrameShape(QFrame::HLine);
+    divider->setFrameShadow(QFrame::Sunken);
+
+    auto *favouritesHeading = new QLabel("Favourites");
+    QFont headingFont = favouritesHeading->font();
+    headingFont.setBold(true);
+    favouritesHeading->setFont(headingFont);
+
+    auto *sidebarLayout = new QVBoxLayout;
+    sidebarLayout->setContentsMargins(0, 0, 0, 0);
+    sidebarLayout->setSpacing(0);
+    sidebarLayout->addLayout(controls);
+    sidebarLayout->addWidget(divider);
+    auto *favouritesLayout = new QVBoxLayout;
+    favouritesLayout->setContentsMargins(14, 10, 14, 10);
+    favouritesLayout->setSpacing(6);
+    favouritesLayout->addWidget(favouritesHeading);
+    favouritesLayout->addWidget(m_favouritesStack, 1);
+    favouritesLayout->addWidget(m_listStatus);
+    sidebarLayout->addLayout(favouritesLayout, 1);
+
+    auto *sidebar = new QWidget;
+    sidebar->setLayout(sidebarLayout);
+    sidebar->setMinimumWidth(250);
+    sidebar->setMaximumWidth(360);
+
+    // ---- Right: display and Last Heard, then PTT and levels.
+    auto *lastHeardHeading = new QLabel("Last Heard");
+    lastHeardHeading->setFont(headingFont);
+    auto *lastHeardBox = new QWidget;
+    auto *lastHeardLayout = new QVBoxLayout(lastHeardBox);
+    lastHeardLayout->setContentsMargins(0, 0, 0, 0);
+    lastHeardLayout->setSpacing(8);
+    lastHeardLayout->addWidget(lastHeardHeading);
+    lastHeardLayout->addWidget(m_lastHeardTable, 1);
+    lastHeardBox->setMinimumWidth(260);
+
+    auto *displaySplitter = new QSplitter;
+    displaySplitter->setChildrenCollapsible(false);
+    displaySplitter->setHandleWidth(14);
+    displaySplitter->addWidget(m_display);
+    displaySplitter->addWidget(lastHeardBox);
+    displaySplitter->setStretchFactor(0, 3);
+    displaySplitter->setStretchFactor(1, 2);
+
+    m_audioLevels = new AudioLevelsPanel(AudioLevelsPanel::Style::Strip);
     connect(m_audioLevels, &AudioLevelsPanel::changed, this, [this](int mic, int speaker) {
         setVolumes(mic, speaker);
         emit volumesChanged(mic, speaker);
@@ -247,26 +356,35 @@ YsfTab::YsfTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(paren
         }
         if (startRecording("YSF " + m_connectedName).isEmpty()) m_audioLevels->setRecording(false);
     });
-    layout->addWidget(m_audioLevels);
     makeLargePttButton(m_pttButton);
-    layout->addWidget(m_pttButton);
+
+    auto *right = new QWidget;
+    auto *rightLayout = new QVBoxLayout(right);
+    rightLayout->setContentsMargins(16, 16, 16, 16);
+    rightLayout->setSpacing(14);
+    rightLayout->addWidget(displaySplitter, 1);
+    rightLayout->addWidget(m_pttButton);
+    rightLayout->addWidget(m_audioLevels);
 
     auto *levelTimer = new QTimer(this);
     connect(levelTimer, &QTimer::timeout, this, [this] {
         int mic = m_capture.takePeak();
         m_audioLevels->updateLevels(m_pttActive.load() ? mic : 0, m_playback.takePeak());
         updateVocoderStatus();
+        updateReceiving();
     });
     levelTimer->start(50);
 
-    auto *leftPanel = new QWidget;
-    leftPanel->setLayout(layout);
+    // Sidebar | radio.
     auto *splitter = new QSplitter;
-    m_splitter = splitter;
-    splitter->addWidget(leftPanel);
-    splitter->addWidget(m_lastHeardTable);
+    m_splitter = splitter; // the sidebar width follows from page to page
+    splitter->setChildrenCollapsible(false);
+    splitter->addWidget(sidebar);
+    splitter->addWidget(right);
     splitter->setStretchFactor(0, 0);
     splitter->setStretchFactor(1, 1);
+    splitter->setSizes({270, 900});
+
     auto *outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
     outer->addWidget(splitter);
@@ -294,6 +412,11 @@ int YsfTab::selectedRow() const {
     return -1;
 }
 
+QString YsfTab::selectedName() const {
+    int row = selectedRow();
+    return row >= 0 ? m_model->data(m_model->index(row, 0), YsfReflectorModel::NameRole).toString() : QString();
+}
+
 void YsfTab::rememberedDgIdFor(const QString &reflector) {
     if (!m_dgIdBox || reflector == m_dgIdReflector) return;
     m_dgIdReflector = reflector;
@@ -304,12 +427,11 @@ void YsfTab::updateConnectButtonEnabled() {
     // The box follows the picked reflector -- not while connected, when it
     // belongs to the connected one whatever the picker shows.
     int row = selectedRow();
-    if (!m_connected && !m_busy)
-        rememberedDgIdFor(row >= 0 ? m_model->data(m_model->index(row, 0), YsfReflectorModel::NameRole).toString()
-                                   : QString());
+    if (!m_connected && !m_busy) rememberedDgIdFor(selectedName());
     if (!m_connectButton) return; // a signal during construction
     m_connectButton->setEnabled(!m_busy && (m_connected || row >= 0));
-    updateAddFavouriteEnabled();
+    updateFavouriteStar();
+    if (m_linkLabel && !m_connected) updateLinkText();
 }
 
 void YsfTab::startConnect() {
@@ -326,8 +448,6 @@ void YsfTab::startConnect() {
     QString name = m_model->data(index, YsfReflectorModel::NameRole).toString();
     QString host = m_model->data(index, YsfReflectorModel::HostRole).toString();
     int port = m_model->data(index, YsfReflectorModel::PortRole).toInt();
-    m_connectButton->setStyleSheet("");
-    m_statusLabel->setStyleSheet(theme::statusLabelStyle());
     setBusy(true, "Connecting to " + name + "...");
     if (m_worker.joinable()) m_worker.join();
     m_worker = std::thread(&YsfTab::connectWorker, this, name, host, port, m_settings);
@@ -372,6 +492,7 @@ void YsfTab::connectWorker(QString name, QString host, int port, GuiSettings set
         // On the network thread once run() starts: decoded through the
         // vocoder; stream starts marshalled to the GUI thread.
         m_client->setVoiceSink([this](const uint8_t *ambe) {
+            m_rx.frame();
             m_vocoder->decode(ambe, [this](const short *pcm) { m_rxQueue.push(pcm); });
         });
         m_client->setStreamStartSink([this](const ysf::StreamInfo &info) {
@@ -400,13 +521,11 @@ void YsfTab::connectWorker(QString name, QString host, int port, GuiSettings set
 
 void YsfTab::onConnectFinished(bool ok, QString error, QString name) {
     if (!ok) {
-        setBusy(false, "Connect failed: " + error);
-        m_connectButton->setStyleSheet(kErrorButtonStyle);
-        m_statusLabel->setStyleSheet(theme::errorLabelStyle());
+        setBusy(false, "Connect failed: " + error, DisplayPanel::Status::Error);
         QMessageBox::warning(this, "Connect failed", error);
         return;
     }
-    for (QLabel *l : {m_sourceLabel, m_destinationLabel, m_gatewayLabel, m_modeLabel, m_dgIdLabel}) l->setText("—");
+    clearStreamFields();
     m_connectedName = name;
     m_pttActive.store(false);
     m_captureThread = std::thread(ysf::captureThread, m_vocoder.get(), &m_capture, m_client.get(), m_silence,
@@ -426,7 +545,7 @@ void YsfTab::onConnectFinished(bool ok, QString error, QString name) {
             },
             Qt::QueuedConnection);
     });
-    setConnected(true, "Connected to " + name);
+    setConnected(true, "Connected to " + name, DisplayPanel::Status::Connected);
 }
 
 void YsfTab::onStreamStarted(ysf::StreamInfo info) {
@@ -436,6 +555,14 @@ void YsfTab::onStreamStarted(ysf::StreamInfo info) {
     m_gatewayLabel->setText(QString::fromStdString(info.gateway));
     m_modeLabel->setText(modeText(info.dataType));
     m_dgIdLabel->setText(info.dgId < 0 ? "?" : dgIdText(info.dgId));
+    for (QLabel *label : {m_sourceLabel, m_destinationLabel, m_gatewayLabel})
+        if (label->text().trimmed().isEmpty()) label->setText("—");
+    m_timeLabel->setText(QTime::currentTime().toString("HH:mm:ss") + "  •  YSF");
+    // Lit until the audio stops -- at once for a stream that isn't played
+    // (VW, data): no frames come, so 3 s after the header.
+    m_rx.header();
+    m_display->setReceiving(true);
+    m_sourceLabel->setStyleSheet(QString("color: %1;").arg(m_display->talkingColor()));
 
     m_lastHeardTable->insertRow(0);
     m_lastHeardTable->setItem(0, 0, new QTableWidgetItem(QTime::currentTime().toString("HH:mm:ss")));
@@ -460,9 +587,7 @@ void YsfTab::onDisconnectFinished() {
     m_dv.reset();
     if (m_lostConnection) {
         m_lostConnection = false;
-        setConnected(false, "Connection to " + m_connectedName + " lost.");
-        m_connectButton->setStyleSheet(kErrorButtonStyle);
-        m_statusLabel->setStyleSheet(theme::errorLabelStyle());
+        setConnected(false, "Connection to " + m_connectedName + " lost.", DisplayPanel::Status::Error);
         return;
     }
     setConnected(false, "Disconnected.");
@@ -493,15 +618,17 @@ void YsfTab::setVolumes(int mic, int speaker) {
     m_playback.setGain(sliderToGain(speaker));
 }
 
-void YsfTab::setBusy(bool busy, const QString &status) {
+void YsfTab::setBusy(bool busy, const QString &status, DisplayPanel::Status kind) {
     m_busy = busy;
     m_reflectorCombo->setEnabled(!busy && !m_connected);
-    m_statusLabel->setText(status);
+    m_display->setStatus(status, kind);
+    if (busy) m_connectButton->setState(ConnectButton::State::Changing);
+    else m_connectButton->setState(m_connected ? ConnectButton::State::On : ConnectButton::State::Off);
     updateConnectButtonEnabled();
     emit stateChanged();
 }
 
-void YsfTab::setConnected(bool connected, const QString &status) {
+void YsfTab::setConnected(bool connected, const QString &status, DisplayPanel::Status kind) {
     m_connected = connected;
     m_connectedStatus = connected ? status : QString();
     m_vocoderDown = false;
@@ -513,11 +640,52 @@ void YsfTab::setConnected(bool connected, const QString &status) {
         m_audioLevels->setRecording(false);
     }
     m_connectButton->setText(connected ? "Disconnect" : "Connect");
-    m_connectButton->setStyleSheet(connected ? kConnectedButtonStyle : "");
-    m_statusLabel->setStyleSheet(theme::statusLabelStyle());
     m_pttButton->setEnabled(connected);
-    if (!connected) m_pttButton->setChecked(false);
-    setBusy(false, status);
+    if (!connected) {
+        m_pttButton->setChecked(false); // in case we disconnected mid-send
+        m_display->setReceiving(false);
+        m_rx.reset();
+        m_sourceLabel->setStyleSheet(QString("color: %1;").arg(m_display->valueColor()));
+    }
+    setBusy(false, status, kind);
+    updateLinkText();
+}
+
+void YsfTab::updateLinkText() {
+    QString name = m_connected ? m_connectedName : selectedName();
+    QString text = QString("—");
+    if (!name.isEmpty()) {
+        text = name;
+        for (int row = 0; row < m_model->rowCount(); row++) {
+            QModelIndex index = m_model->index(row, 0);
+            if (m_model->data(index, YsfReflectorModel::NameRole).toString() == name) {
+                text += "  (" + m_model->data(index, YsfReflectorModel::NumberRole).toString() + ")";
+                break;
+            }
+        }
+    }
+    m_linkLabel->setText(text);
+    m_linkLabel->setStyleSheet(
+        QString("color: %1;").arg(m_connected ? m_display->valueColor() : m_display->dimColor()));
+}
+
+void YsfTab::clearStreamFields() {
+    for (QLabel *label : {m_sourceLabel, m_destinationLabel, m_gatewayLabel, m_modeLabel, m_dgIdLabel})
+        label->setText("—");
+    m_timeLabel->setText(" ");
+}
+
+// Follows the audio both ways, as on the D-Star page.
+void YsfTab::updateReceiving() {
+    bool on = !m_rx.overEnded();
+    if (on == m_display->receiving()) return;
+    m_display->setReceiving(on);
+    m_sourceLabel->setStyleSheet(QString("color: %1;").arg(on ? m_display->talkingColor() : m_display->valueColor()));
+}
+
+void YsfTab::setListStatus(const QString &text) {
+    m_listStatus->setText(text);
+    m_listStatus->setVisible(!text.isEmpty());
 }
 
 void YsfTab::updateVocoderStatus() {
@@ -527,26 +695,34 @@ void YsfTab::updateVocoderStatus() {
     bool down = !m_dv->isResponding();
     if (down == m_vocoderDown) return;
     m_vocoderDown = down;
-    m_statusLabel->setText(down ? m_connectedStatus + " — ThumbDV not responding" : m_connectedStatus);
-    m_statusLabel->setStyleSheet(down ? theme::errorLabelStyle() : theme::statusLabelStyle());
+    if (down) m_display->setStatus(m_connectedStatus + " — ThumbDV not responding", DisplayPanel::Status::Error);
+    else m_display->setStatus(m_connectedStatus, DisplayPanel::Status::Connected);
 }
 
 bool YsfTab::isFavourite(const QString &name) const {
     for (int i = 0; i < m_favouritesList->count(); i++)
-        if (m_favouritesList->item(i)->text() == name) return true;
+        if (m_favouritesList->item(i)->data(kFavouriteNameRole).toString() == name) return true;
     return false;
 }
 
 void YsfTab::addFavouriteItem(const QString &name) {
     if (name.isEmpty() || isFavourite(name)) return;
-    m_favouritesList->addItem(name);
+    auto *item = new QListWidgetItem("★  " + name);
+    item->setData(kFavouriteNameRole, name);
+    m_favouritesList->addItem(item);
 }
 
-void YsfTab::updateAddFavouriteEnabled() {
-    if (!m_addFavouriteButton) return;
-    int row = selectedRow();
-    m_addFavouriteButton->setEnabled(
-        row >= 0 && !isFavourite(m_model->data(m_model->index(row, 0), YsfReflectorModel::NameRole).toString()));
+void YsfTab::removeFavouriteItem(QListWidgetItem *item) {
+    delete m_favouritesList->takeItem(m_favouritesList->row(item));
+    saveFavourites();
+    updateFavouriteStar();
+}
+
+void YsfTab::updateFavouriteStar() {
+    if (!m_favouriteStar || !m_favouritesList) return; // a selection signal fired mid-construction
+    QString name = selectedName();
+    m_favouriteStar->setEnabled(!name.isEmpty());
+    m_favouriteStar->setOn(!name.isEmpty() && isFavourite(name));
 }
 
 void YsfTab::selectFavourite(const QString &name) {
@@ -557,7 +733,7 @@ void YsfTab::selectFavourite(const QString &name) {
             return;
         }
     }
-    m_statusLabel->setText(name + " isn't in the reflector list");
+    setListStatus(name + " isn't in the reflector list");
 }
 
 void YsfTab::loadFavourites() {
@@ -571,7 +747,8 @@ void YsfTab::loadFavourites() {
 
 void YsfTab::saveFavourites() const {
     QJsonArray array;
-    for (int i = 0; i < m_favouritesList->count(); i++) array.append(m_favouritesList->item(i)->text());
+    for (int i = 0; i < m_favouritesList->count(); i++)
+        array.append(m_favouritesList->item(i)->data(kFavouriteNameRole).toString());
     QFile f(favouritesFilePath());
     if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(QJsonDocument(array).toJson(QJsonDocument::Indented));
 }

@@ -1,8 +1,9 @@
 #pragma once
 
-// YSF (System Fusion) tab: a searchable YSF reflector picker, connect/
-// disconnect, PTT, the last stream's callsigns and a Last Heard list --
-// the D-Star tab's shape, for YsfClient. One session at a time: ThumbDV
+// YSF (System Fusion) page, in the transceiver layout (see transceiver.h)
+// like the D-Star page: reflector picker, DG-ID, Connect and favourites on
+// the left; the display (reflector, the last stream's callsigns, mode and
+// DG-ID) with Last Heard beside it, then PTT and the levels strip. One session at a time: ThumbDV
 // (at DMR's rate, which is YSF DN mode's), ALSA streams, and the capture,
 // playback and network threads, all stopped by ysf::g_running.
 
@@ -16,6 +17,7 @@
 #include "dvcontroller.h"
 #include "protocoltab.h"
 #include "settings.h"
+#include "transceiver.h"
 #include "vocoder_pipeline.h"
 #include "ysf_client.h"
 
@@ -25,6 +27,7 @@ class QLabel;
 class QListWidget;
 class QListWidgetItem;
 class QPushButton;
+class QStackedWidget;
 class QTableWidget;
 class YsfReflectorModel;
 
@@ -59,9 +62,19 @@ private:
     void startDisconnect();
     void onDisconnectFinished();
 
-    void setBusy(bool busy, const QString &status);
-    void setConnected(bool connected, const QString &status);
+    void setBusy(bool busy, const QString &status, DisplayPanel::Status kind = DisplayPanel::Status::Busy);
+    void setConnected(bool connected, const QString &status, DisplayPanel::Status kind = DisplayPanel::Status::Idle);
     void updateVocoderStatus();
+    // The picked reflector's name, empty if none.
+    QString selectedName() const;
+    // The display's Reflector line: what's linked while connected,
+    // otherwise what's picked (dimmed).
+    void updateLinkText();
+    void clearStreamFields();
+    // Polled with the level meters: the RX lamp follows the audio.
+    void updateReceiving();
+    // The caption under the favourites (reflector list problems).
+    void setListStatus(const QString &text);
 
     // The DG-ID last used on each reflector (ysf_dgids.json), put back in
     // the DG-ID box when that reflector is picked: on reflectors with rooms
@@ -73,10 +86,11 @@ private:
     // Favourites: reflector names, in ysf_favourites.json.
     bool isFavourite(const QString &name) const;
     void addFavouriteItem(const QString &name);
+    void removeFavouriteItem(QListWidgetItem *item);
     void selectFavourite(const QString &name);
     void loadFavourites();
     void saveFavourites() const;
-    void updateAddFavouriteEnabled();
+    void updateFavouriteStar();
 
     GuiSettings m_settings;
 
@@ -86,16 +100,21 @@ private:
     QComboBox *m_dgIdBox = nullptr;
     QJsonObject m_dgIds;       // reflector name -> DG-ID
     QString m_dgIdReflector;   // the reflector the box's value belongs to
-    QPushButton *m_connectButton = nullptr;
+    ConnectButton *m_connectButton = nullptr;
     QPushButton *m_pttButton;
-    QPushButton *m_addFavouriteButton = nullptr;
+    FavouriteStar *m_favouriteStar = nullptr;
     QListWidget *m_favouritesList = nullptr;
-    QLabel *m_statusLabel;
-    QLabel *m_sourceLabel;
-    QLabel *m_destinationLabel;
-    QLabel *m_gatewayLabel;
-    QLabel *m_modeLabel;
-    QLabel *m_dgIdLabel;
+    // The list, or a hint in its place while it's empty.
+    QStackedWidget *m_favouritesStack = nullptr;
+    QLabel *m_listStatus = nullptr;
+    DisplayPanel *m_display = nullptr;
+    QLabel *m_linkLabel = nullptr;
+    QLabel *m_sourceLabel = nullptr;
+    QLabel *m_timeLabel = nullptr;
+    QLabel *m_destinationLabel = nullptr;
+    QLabel *m_gatewayLabel = nullptr;
+    QLabel *m_modeLabel = nullptr;
+    QLabel *m_dgIdLabel = nullptr;
     QTableWidget *m_lastHeardTable;
     AudioLevelsPanel *m_audioLevels;
 
@@ -111,6 +130,7 @@ private:
     std::thread m_captureThread, m_playbackThread, m_networkThread;
     std::thread m_worker;
     std::atomic<bool> m_pttActive{false};
+    RxActivity m_rx; // the RX lamp
     bool m_connected = false;
     bool m_busy = false;
     bool m_lostConnection = false;

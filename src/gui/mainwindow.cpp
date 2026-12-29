@@ -195,8 +195,7 @@ void MainWindow::showMode(const QString &mode) {
     // layout: the page being shown takes the width the one being left had
     // (which reflects wherever the user dragged it). Deferred a tick --
     // the page being revealed hasn't been laid out at its real size yet,
-    // so its splitter can't take a width until it has. Pages without one
-    // (the D-Star page's transceiver layout) report 0.
+    // so its splitter can't take a width until it has.
     if (!from || from == to) return;
     int width = from->leftPaneWidth();
     if (width <= 0) return;

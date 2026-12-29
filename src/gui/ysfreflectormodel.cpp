@@ -50,6 +50,7 @@ QVariant YsfReflectorModel::data(const QModelIndex &index, int role) const {
     if (role == HostRole) return QString::fromStdString(r.host);
     if (role == PortRole) return r.port;
     if (role == NameRole) return QString::fromStdString(r.name);
+    if (role == NumberRole) return QString::fromStdString(r.id);
     return {};
 }
 

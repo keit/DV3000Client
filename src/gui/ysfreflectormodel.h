@@ -22,6 +22,7 @@ public:
         HostRole = Qt::UserRole + 1,
         PortRole,
         NameRole,
+        NumberRole, // the 5-digit id, e.g. "21080"
     };
 
     explicit YsfReflectorModel(QObject *parent = nullptr);

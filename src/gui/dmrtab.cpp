@@ -513,6 +513,7 @@ DmrTab::DmrTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(paren
 
     // Sidebar | radio.
     auto *splitter = new QSplitter;
+    m_splitter = splitter; // the sidebar width follows from page to page
     splitter->setChildrenCollapsible(false);
     splitter->addWidget(sidebar);
     splitter->addWidget(right);

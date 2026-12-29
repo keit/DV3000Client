@@ -444,9 +444,9 @@ DStarTab::DStarTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(p
     });
     levelTimer->start(50);
 
-    // Sidebar | radio. Not m_splitter: that carries the left/Last Heard
-    // border between the DMR and YSF pages, whose layouts still differ.
+    // Sidebar | radio.
     auto *splitter = new QSplitter;
+    m_splitter = splitter; // the sidebar width follows from page to page
     splitter->setChildrenCollapsible(false);
     splitter->addWidget(sidebar);
     splitter->addWidget(right);

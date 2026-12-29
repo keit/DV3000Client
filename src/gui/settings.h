@@ -47,6 +47,10 @@ struct GuiSettings {
     // loud different stations are. Shared by both tabs, like the volumes.
     bool autoLevel = true;
 
+    // The main window's mode switch (D-STAR / DMR / YSF): "dstar", "dmr"
+    // or "ysf", to start in the mode last used.
+    QString mode = "dstar";
+
     // DMR identity. The DMR ID is one per operator, so it's shared by every
     // network; each network has its own server and its own password (TGIF's
     // is a key generated in your TGIF account, not your BrandMeister

@@ -138,7 +138,7 @@ int main(int argc, char **argv) {
     }
 
     std::thread playbackThread;
-    if (!logOnly) playbackThread = std::thread(audio::playbackThread, &playback, &rxQueue, &dmr::g_running, nullptr, nullptr);
+    if (!logOnly) playbackThread = std::thread(audio::playbackThread, &playback, &rxQueue, &dmr::g_running, nullptr, nullptr, 0);
     std::thread rateThread;
     if (logOnly)
         rateThread = std::thread([&] {

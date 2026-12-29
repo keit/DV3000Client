@@ -1,10 +1,11 @@
 #pragma once
 
-// Main window: hosts one tab per protocol (D-Star, DMR -- see DStarTab and
-// DmrTab) in a QTabWidget, plus the menu bar (Settings, shared across both
-// tabs since they read the same GuiSettings; Quit; log file location) and
-// the space-bar PTT shortcut, routed to whichever tab is currently active
-// via the ProtocolTab interface both implement.
+// Main window: one page per protocol (D-Star, DMR, YSF -- see DStarTab,
+// DmrTab and YsfTab) in a stack, picked by the mode switch at the top of
+// the showing page's controls (locked while connected), plus the menu bar
+// (Settings, shared by every page since they read the same GuiSettings;
+// Quit; log file location) and the space-bar PTT shortcut, routed to the
+// showing page via the ProtocolTab interface they all implement.
 
 #include <QMainWindow>
 
@@ -12,7 +13,8 @@
 
 class QAction;
 class QLabel;
-class QTabWidget;
+class QStackedWidget;
+class ModeSwitch;
 class DStarTab;
 class DmrTab;
 class YsfTab;
@@ -38,8 +40,10 @@ private:
 
     GuiSettings m_settings;
 
-    QTabWidget *m_tabs;
-    int m_currentTabIndex = 0; // the tab being left, as of the next currentChanged
+    void showMode(const QString &mode);
+
+    QStackedWidget *m_pages;
+    ModeSwitch *m_modeSwitch;
     DStarTab *m_dstarTab;
     DmrTab *m_dmrTab;
     YsfTab *m_ysfTab;

@@ -18,6 +18,7 @@
 #include <QPushButton>
 #include <QSplitter>
 #include <QStandardPaths>
+#include <QVBoxLayout>
 #include <QWidget>
 
 #include "dvcontroller.h"
@@ -100,6 +101,10 @@ public:
         return base + "/DV3K Client";
     }
 
+    // Where MainWindow puts the mode switch (D-STAR / DMR / YSF) while
+    // this page is showing: the top of its controls.
+    QVBoxLayout *modeSwitchSlot() const { return m_modeSwitchSlot; }
+
     int leftPaneWidth() const { return m_splitter ? m_splitter->sizes().value(0) : 0; }
     void setLeftPaneWidth(int width) {
         if (!m_splitter) return;
@@ -110,6 +115,8 @@ public:
 protected:
     // Set by each tab's constructor to its left/Last-Heard splitter.
     QSplitter *m_splitter = nullptr;
+    // Set by each tab's constructor; see modeSwitchSlot().
+    QVBoxLayout *m_modeSwitchSlot = nullptr;
 
     // What the Record button records into: each tab passes it to its
     // playback thread, which writes everything played.

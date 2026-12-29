@@ -19,7 +19,12 @@ class QSlider;
 class AudioLevelsPanel : public QWidget {
     Q_OBJECT
 public:
-    explicit AudioLevelsPanel(QWidget *parent = nullptr);
+    // Boxes: a Microphone and a Speaker group box, stacked (the DMR and
+    // YSF pages' left column). Strip: the transceiver layout's bar under
+    // PTT -- both sliders with their meters on the left, Auto level and
+    // Record on the right.
+    enum class Style { Boxes, Strip };
+    explicit AudioLevelsPanel(Style style = Style::Boxes, QWidget *parent = nullptr);
 
     // Moves the sliders without emitting anything -- for syncing from the
     // other tab or from saved settings, where echoing the change back
@@ -58,4 +63,8 @@ private:
     QProgressBar *m_speakerLevel;
     QPushButton *m_record;
     QCheckBox *m_autoLevel;
+    bool m_syncing = false; // in setVolumes()
+
+    void buildBoxes();
+    void buildStrip();
 };

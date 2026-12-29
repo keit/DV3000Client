@@ -242,6 +242,7 @@ if(Qt6_FOUND)
     src/gui/settingsdialog.cpp
     src/gui/talkgroupdirectory.cpp
     src/gui/talkgrouplistmodel.cpp
+    src/gui/transceiver.cpp
     src/gui/ysfreflectormodel.cpp
     src/gui/ysftab.cpp
     resources/dv3kclient.qrc

@@ -220,6 +220,9 @@ YsfTab::YsfTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(paren
     bottomRow->addWidget(m_statusLabel, 1);
 
     auto *layout = new QVBoxLayout;
+    m_modeSwitchSlot = new QVBoxLayout;
+    m_modeSwitchSlot->setContentsMargins(0, 0, 0, 6);
+    layout->addLayout(m_modeSwitchSlot);
     layout->addWidget(m_reflectorCombo);
     layout->addLayout(favouriteRow);
     layout->addLayout(bottomRow);
@@ -409,7 +412,7 @@ void YsfTab::onConnectFinished(bool ok, QString error, QString name) {
     m_captureThread = std::thread(ysf::captureThread, m_vocoder.get(), &m_capture, m_client.get(), m_silence,
                                   [this] { return m_pttActive.load(); });
     m_playbackThread =
-        std::thread(audio::playbackThread, &m_playback, &m_rxQueue, &ysf::g_running, &m_recorder, &m_autoLevel);
+        std::thread(audio::playbackThread, &m_playback, &m_rxQueue, &ysf::g_running, &m_recorder, &m_autoLevel, 0);
     // run() returning by itself means the reflector went silent.
     m_networkThread = std::thread([this] {
         m_client->run(&ysf::g_running);

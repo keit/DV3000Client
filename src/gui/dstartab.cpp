@@ -5,8 +5,8 @@
 #include <QCompleter>
 #include <QDir>
 #include <QFile>
-#include <QFormLayout>
-#include <QGroupBox>
+#include <QFrame>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QJsonArray>
@@ -22,6 +22,7 @@
 #include <QShortcut>
 #include <QStandardItemModel>
 #include <QSplitter>
+#include <QStackedWidget>
 #include <QStandardPaths>
 #include <QTableWidget>
 #include <QTime>
@@ -35,11 +36,9 @@
 #include "theme.h"
 
 namespace {
-// Button/label colors are set explicitly (rather than left to the system
-// theme) specifically to be visible cues independent of it -- white text
-// reads fine on both regardless of light/dark mode.
-const char *kConnectedButtonStyle = "background-color: #4CAF50; color: white;";
-const char *kErrorButtonStyle = "background-color: #f44336; color: white;";
+// The PTT button's colour is set explicitly (rather than left to the
+// system theme) to be a visible cue independent of it -- white text reads
+// fine on it in light and dark mode alike.
 // Distinct from the error red above -- an "on-air" orange, deliberately
 // hard to miss so a forgotten toggled-on transmit is obvious at a glance.
 const char *kSendingButtonStyle = "background-color: #ff9800; color: white;";
@@ -60,10 +59,19 @@ QString favouriteText(const QString &reflectorName, char module) {
 QString moduleText(char module) { return module == '*' ? QString("all") : QString(QChar(module)); }
 } // namespace
 
+// What the network thread hands each decoded frame to: the playback
+// queue, noting the time for the RX lamp.
+std::function<void(const short *)> DStarTab::rxSink() {
+    return [this](const short *pcm) {
+        m_rxQueue.push(pcm);
+        m_rx.frame();
+    };
+}
+
 DStarTab::DStarTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(parent), m_settings(settings) {
     m_model = new ReflectorListModel(this);
     connect(m_model, &ReflectorListModel::refreshFailed, this, [this](const QString &error) {
-        m_statusLabel->setText("Reflector list: " + error + " (showing static list only)");
+        setListStatus("Reflector list: " + error + " (showing static list only)");
     });
 
     // Editable combo box backed directly by the model (no filtering proxy
@@ -80,7 +88,13 @@ DStarTab::DStarTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(p
     m_reflectorCombo->setInsertPolicy(QComboBox::NoInsert);
     m_reflectorCombo->setModel(m_model);
     m_reflectorCombo->setCurrentIndex(-1);
-    m_reflectorCombo->lineEdit()->setPlaceholderText("Search reflectors and gateways (e.g. 123, XLX123, XRF587, REF001, ZL2VH)...");
+    m_reflectorCombo->lineEdit()->setPlaceholderText("Search (e.g. XLX307, REF001)...");
+    m_reflectorCombo->setToolTip("Search reflectors and gateways (e.g. 123, XLX123, XRF587, REF001, ZL2VH)");
+    // The sidebar is narrow: let the combo shrink to it rather than widen
+    // it to the longest entry.
+    m_reflectorCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_reflectorCombo->setMinimumContentsLength(8);
+    m_reflectorCombo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     m_reflectorCombo->setStyleSheet(theme::contentBackground("QComboBox QAbstractItemView"));
 
     // QComboBox resets currentIndex to row 0 on its own whenever its model
@@ -121,6 +135,8 @@ DStarTab::DStarTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(p
     completer->setFilterMode(Qt::MatchContains); // matches anywhere in the name/country/comment, not just a prefix
     completer->setCompletionMode(QCompleter::PopupCompletion);
     completer->popup()->setStyleSheet(theme::contentBackground("QAbstractItemView"));
+    // Wider than the sidebar's field, so names and comments fit.
+    completer->popup()->setMinimumWidth(420);
     m_reflectorCombo->setCompleter(completer);
 
     // Re-check on every text change, not just when currentIndex() itself
@@ -152,7 +168,7 @@ DStarTab::DStarTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(p
     for (char c = 'A'; c <= 'Z'; c++) m_targetModule->addItem(QString(QChar(c)), static_cast<int>(c));
     connect(m_targetModule, &QComboBox::currentIndexChanged, this, &DStarTab::updateConnectButtonEnabled);
 
-    m_connectButton = new QPushButton("Connect");
+    m_connectButton = new ConnectButton;
     connect(m_connectButton, &QPushButton::clicked, this, &DStarTab::onConnectClicked);
 
     // Toggle, not press-and-hold: one click/press switches into sending
@@ -168,30 +184,64 @@ DStarTab::DStarTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(p
         m_pttActive.store(sending);
         m_pttButton->setText(sending ? "Sending (click to stop)" : "PTT to send");
         m_pttButton->setStyleSheet(sending ? kSendingButtonStyle : "");
+        m_display->setTransmitting(sending);
     });
 
-    m_statusLabel = new QLabel("Disconnected.");
-    m_statusLabel->setStyleSheet(theme::statusLabelStyle());
-    // A QLabel's minimum width is its full text width, so a long status
-    // would raise the left panel's minimum and squeeze the splitter.
-    // Ignored lets it clip instead of dictating the panel's width.
-    m_statusLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    // ---- The display: link, who's talking and the rest of their header
+    // (kept after the over ends), and the status tile.
+    m_display = new DisplayPanel("D-STAR");
+    m_linkLabel = m_display->value(1.6, true);
+    m_myCallLabel = m_display->value(3.4, true);
+    m_timeLabel = m_display->secondary(1.15);
+    m_myCall2Label = m_display->value();
+    m_urCallLabel = m_display->value();
+    m_rpt1Label = m_display->value();
+    m_rpt2Label = m_display->value();
+    m_txMessageLabel = m_display->value();
+    m_txMessageLabel->setFont([] {
+        QFont f;
+        f.setPointSizeF(f.pointSizeF() * 1.15);
+        f.setBold(true);
+        return f;
+    }());
 
-    m_rpt1Label = new QLabel("—");
-    m_rpt2Label = new QLabel("—");
-    m_urCallLabel = new QLabel("—");
-    m_myCallLabel = new QLabel("—");
-    m_myCall2Label = new QLabel("—");
-    m_txMessageLabel = new QLabel("—");
+    auto *linkRow = new QHBoxLayout;
+    linkRow->setSpacing(12);
+    linkRow->addWidget(m_display->fieldLabel("Reflector:"));
+    linkRow->addWidget(m_linkLabel, 1);
+    // A grid, for its baseline alignment: label and callsign differ in size.
+    auto *fromRow = new QGridLayout;
+    fromRow->setHorizontalSpacing(12);
+    fromRow->addWidget(m_display->fieldLabel("From:"), 0, 0, Qt::AlignBaseline);
+    fromRow->addWidget(m_myCallLabel, 0, 1, Qt::AlignBaseline);
+    fromRow->setColumnStretch(1, 1);
 
-    auto *headerBox = new QGroupBox("Last received header");
-    auto *headerForm = new QFormLayout(headerBox);
-    headerForm->addRow("MYCALL:", m_myCallLabel);
-    headerForm->addRow("MYCALL2:", m_myCall2Label);
-    headerForm->addRow("URCALL:", m_urCallLabel);
-    headerForm->addRow("RPT1:", m_rpt1Label);
-    headerForm->addRow("RPT2:", m_rpt2Label);
-    headerForm->addRow("TX message:", m_txMessageLabel);
+    auto *grid = new QGridLayout;
+    grid->setHorizontalSpacing(14);
+    grid->setVerticalSpacing(8);
+    grid->addWidget(m_display->fieldLabel("MYCALL2:"), 0, 0);
+    grid->addWidget(m_myCall2Label, 0, 1);
+    grid->addWidget(m_display->fieldLabel("URCALL:"), 0, 2);
+    grid->addWidget(m_urCallLabel, 0, 3);
+    grid->addWidget(m_display->fieldLabel("RPT1:"), 1, 0);
+    grid->addWidget(m_rpt1Label, 1, 1);
+    grid->addWidget(m_display->fieldLabel("RPT2:"), 1, 2);
+    grid->addWidget(m_rpt2Label, 1, 3);
+    grid->addWidget(m_display->fieldLabel("TX message:"), 2, 0);
+    grid->addWidget(m_txMessageLabel, 2, 1, 1, 3);
+    grid->setColumnStretch(1, 1);
+    grid->setColumnStretch(3, 1);
+
+    QVBoxLayout *fields = m_display->fieldsLayout();
+    fields->addSpacing(4);
+    fields->addLayout(linkRow);
+    fields->addSpacing(4);
+    fields->addWidget(m_display->line());
+    fields->addSpacing(6);
+    fields->addLayout(fromRow);
+    fields->addWidget(m_timeLabel);
+    fields->addSpacing(8);
+    fields->addLayout(grid);
 
     // Newest first, capped in addLastHeardEntry() -- reflector/module come
     // from the connection itself (m_connectedReflectorName/Module), not
@@ -211,12 +261,24 @@ DStarTab::DStarTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(p
     m_lastHeardTable->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Stretch);
     m_lastHeardTable->setStyleSheet(theme::contentBackground("QTableWidget"));
 
-    m_addFavouriteButton = new QPushButton("Add to favourites");
-    m_addFavouriteButton->setEnabled(false);
-    connect(m_addFavouriteButton, &QPushButton::clicked, this, [this] {
-        addFavouriteItem(selectedReflectorName(), selectedModule());
+    // ---- Favourites: reflector+module pairs, "XLX307 – module B".
+    m_favouriteStar = new FavouriteStar;
+    m_favouriteStar->setEnabled(false);
+    connect(m_favouriteStar, &QToolButton::clicked, this, [this] {
+        QString name = selectedReflectorName();
+        char module = selectedModule();
+        if (isFavourite(name, module)) {
+            for (int i = 0; i < m_favouritesList->count(); i++) {
+                QListWidgetItem *item = m_favouritesList->item(i);
+                if (item->data(kFavouriteNameRole).toString() == name && item->data(kFavouriteModuleRole).toInt() == module) {
+                    removeFavouriteItem(item);
+                    return;
+                }
+            }
+        }
+        addFavouriteItem(name, module);
         saveFavourites();
-        updateAddFavouriteEnabled();
+        updateFavouriteStar();
     });
 
     // Picking an entry loads its reflector and module into the combos, as
@@ -246,28 +308,99 @@ DStarTab::DStarTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(p
         if (QListWidgetItem *item = m_favouritesList->currentItem()) removeFavouriteItem(item);
     });
 
+    auto *emptyHint = new QLabel("Pick a reflector and module, then click \u2606 to add it here.");
+    emptyHint->setWordWrap(true);
+    emptyHint->setAlignment(Qt::AlignCenter);
+    emptyHint->setEnabled(false); // the style's dimmed text
+    emptyHint->setMargin(12);
+    m_favouritesStack = new QStackedWidget;
+    m_favouritesStack->addWidget(m_favouritesList);
+    m_favouritesStack->addWidget(emptyHint);
+    auto showHintWhenEmpty = [this] { m_favouritesStack->setCurrentIndex(m_favouritesList->count() ? 0 : 1); };
+    connect(m_favouritesList->model(), &QAbstractItemModel::rowsInserted, this, showHintWhenEmpty);
+    connect(m_favouritesList->model(), &QAbstractItemModel::rowsRemoved, this, showHintWhenEmpty);
+    m_favouritesStack->setCurrentIndex(1);
+
+    m_listStatus = new QLabel;
+    m_listStatus->setWordWrap(true);
+    m_listStatus->setEnabled(false);
+    m_listStatus->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_listStatus->hide();
+
+    // ---- Left: the controls.
+    auto *pickers = new QGridLayout;
+    pickers->setHorizontalSpacing(8);
+    pickers->setVerticalSpacing(10);
+    pickers->addWidget(new QLabel("Reflector:"), 0, 0, Qt::AlignRight);
+    pickers->addWidget(m_reflectorCombo, 0, 1);
     auto *moduleRow = new QHBoxLayout;
-    moduleRow->addWidget(new QLabel("Target module:"));
-    moduleRow->addWidget(m_targetModule);
-    moduleRow->addStretch();
-    moduleRow->addWidget(m_addFavouriteButton);
+    moduleRow->setSpacing(6);
+    moduleRow->addWidget(m_targetModule, 1);
+    moduleRow->addWidget(m_favouriteStar);
+    pickers->addWidget(new QLabel("Module:"), 1, 0, Qt::AlignRight);
+    pickers->addLayout(moduleRow, 1, 1);
+    pickers->setColumnStretch(1, 1);
 
-    auto *bottomRow = new QHBoxLayout;
-    bottomRow->addWidget(m_connectButton);
-    bottomRow->addWidget(m_statusLabel, 1);
+    m_modeSwitchSlot = new QVBoxLayout;
+    m_modeSwitchSlot->setContentsMargins(0, 0, 0, 0);
 
-    auto *layout = new QVBoxLayout;
-    layout->addWidget(m_reflectorCombo);
-    layout->addLayout(moduleRow);
-    layout->addLayout(bottomRow);
-    layout->addWidget(new QLabel("Favourites:"));
-    layout->addWidget(m_favouritesList, 1);
-    layout->addWidget(headerBox);
+    auto *controls = new QVBoxLayout;
+    controls->setContentsMargins(14, 14, 14, 14);
+    controls->setSpacing(14);
+    controls->addLayout(m_modeSwitchSlot);
+    controls->addLayout(pickers);
+    controls->addWidget(m_connectButton);
 
-    // Mic/speaker volume, at the bottom so it's always in reach mid-QSO.
-    // Forwarded up (volumesChanged) so MainWindow can keep the DMR tab's
-    // sliders and the saved settings in step.
-    m_audioLevels = new AudioLevelsPanel;
+    auto *divider = new QFrame;
+    divider->setFrameShape(QFrame::HLine);
+    divider->setFrameShadow(QFrame::Sunken);
+
+    auto *favouritesHeading = new QLabel("Favourites");
+    QFont headingFont = favouritesHeading->font();
+    headingFont.setBold(true);
+    favouritesHeading->setFont(headingFont);
+
+    auto *sidebarLayout = new QVBoxLayout;
+    sidebarLayout->setContentsMargins(0, 0, 0, 0);
+    sidebarLayout->setSpacing(0);
+    sidebarLayout->addLayout(controls);
+    sidebarLayout->addWidget(divider);
+    auto *favouritesLayout = new QVBoxLayout;
+    favouritesLayout->setContentsMargins(14, 10, 14, 10);
+    favouritesLayout->setSpacing(6);
+    favouritesLayout->addWidget(favouritesHeading);
+    favouritesLayout->addWidget(m_favouritesStack, 1);
+    favouritesLayout->addWidget(m_listStatus);
+    sidebarLayout->addLayout(favouritesLayout, 1);
+
+    auto *sidebar = new QWidget;
+    sidebar->setLayout(sidebarLayout);
+    sidebar->setMinimumWidth(250);
+    sidebar->setMaximumWidth(360);
+
+    // ---- Right: display and Last Heard, then PTT and levels.
+    auto *lastHeardHeading = new QLabel("Last Heard");
+    lastHeardHeading->setFont(headingFont);
+    auto *lastHeardBox = new QWidget;
+    auto *lastHeardLayout = new QVBoxLayout(lastHeardBox);
+    lastHeardLayout->setContentsMargins(0, 0, 0, 0);
+    lastHeardLayout->setSpacing(8);
+    lastHeardLayout->addWidget(lastHeardHeading);
+    lastHeardLayout->addWidget(m_lastHeardTable, 1);
+    lastHeardBox->setMinimumWidth(260);
+
+    auto *displaySplitter = new QSplitter;
+    displaySplitter->setChildrenCollapsible(false);
+    displaySplitter->setHandleWidth(14);
+    displaySplitter->addWidget(m_display);
+    displaySplitter->addWidget(lastHeardBox);
+    displaySplitter->setStretchFactor(0, 3);
+    displaySplitter->setStretchFactor(1, 2);
+
+    // Mic/speaker volume, under PTT so it's always in reach mid-QSO.
+    // Forwarded up (volumesChanged) so MainWindow can keep the other
+    // pages' sliders and the saved settings in step.
+    m_audioLevels = new AudioLevelsPanel(AudioLevelsPanel::Style::Strip);
     connect(m_audioLevels, &AudioLevelsPanel::changed, this, [this](int mic, int speaker) {
         setVolumes(mic, speaker);
         emit volumesChanged(mic, speaker);
@@ -285,9 +418,15 @@ DStarTab::DStarTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(p
         }
         if (startRecording(QString("D-Star %1 %2").arg(m_connectedReflectorName).arg(moduleText(m_connectedModule))).isEmpty()) m_audioLevels->setRecording(false);
     });
-    layout->addWidget(m_audioLevels);
     makeLargePttButton(m_pttButton);
-    layout->addWidget(m_pttButton);
+
+    auto *right = new QWidget;
+    auto *rightLayout = new QVBoxLayout(right);
+    rightLayout->setContentsMargins(16, 16, 16, 16);
+    rightLayout->setSpacing(14);
+    rightLayout->addWidget(displaySplitter, 1);
+    rightLayout->addWidget(m_pttButton);
+    rightLayout->addWidget(m_audioLevels);
 
     // Level meters: peak of what the mic device is delivering and what's
     // going to the speaker (both after gain), polled from the AlsaPcm
@@ -301,18 +440,19 @@ DStarTab::DStarTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(p
         int mic = m_capture.takePeak();
         m_audioLevels->updateLevels(m_pttActive.load() ? mic : 0, m_playback.takePeak());
         updateVocoderStatus();
+        updateReceiving();
     });
     levelTimer->start(50);
 
-    auto *leftPanel = new QWidget;
-    leftPanel->setLayout(layout);
-
+    // Sidebar | radio. Not m_splitter: that carries the left/Last Heard
+    // border between the DMR and YSF pages, whose layouts still differ.
     auto *splitter = new QSplitter;
-    m_splitter = splitter;
-    splitter->addWidget(leftPanel);
-    splitter->addWidget(m_lastHeardTable);
+    splitter->setChildrenCollapsible(false);
+    splitter->addWidget(sidebar);
+    splitter->addWidget(right);
     splitter->setStretchFactor(0, 0);
     splitter->setStretchFactor(1, 1);
+    splitter->setSizes({270, 900});
 
     auto *outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
@@ -417,8 +557,6 @@ void DStarTab::startConnect() {
     QString reflectorName = selectedReflectorName();
     char targetModule = selectedModule();
     bool isDPlus = selectedIsDPlus();
-    m_connectButton->setStyleSheet("");
-    m_statusLabel->setStyleSheet(theme::statusLabelStyle());
     setBusy(true, "Connecting to " + (isDPlus ? reflectorName : host) + "...");
 
     if (m_worker.joinable()) m_worker.join();
@@ -481,8 +619,7 @@ void DStarTab::connectWorker(QString host, QString reflectorName, bool isDPlus, 
 
 QString DStarTab::connectDExtra(const QString &host, char targetModule, const GuiSettings &settings) {
     char myModule = settings.moduleSuffix.isEmpty() ? 'B' : settings.moduleSuffix.at(0).toLatin1();
-    auto client = std::make_unique<dextra::DextraClient>(
-        m_dv.get(), [this](const short *pcm) { m_rxQueue.push(pcm); }, nullptr);
+    auto client = std::make_unique<dextra::DextraClient>(m_dv.get(), rxSink(), nullptr);
     client->setVocoder(m_vocoder.get());
     client->setIdentity(settings.callsign.toStdString(), myModule, settings.suffix.toStdString());
     client->setTxMessage(settings.txMessage.toStdString());
@@ -525,7 +662,7 @@ QString DStarTab::connectDPlus(QString host, const QString &reflectorName, char 
     client->setIdentity(settings.callsign.toStdString(), suffix, settings.suffix.toStdString());
     client->setTxMessage(settings.txMessage.toStdString());
     client->setTarget(reflectorName.toStdString(), targetModule);
-    client->setLiveRx(m_vocoder.get(), [this](const short *pcm) { m_rxQueue.push(pcm); });
+    client->setLiveRx(m_vocoder.get(), rxSink());
     // Every module's streams' headers, not just the one played -- see
     // dplus_client.h. Marshalled to the GUI thread, as for DExtra.
     client->setHeaderSink([this](const dextra::DStarHeader &header) {
@@ -566,19 +703,12 @@ QString DStarTab::connectDPlus(QString host, const QString &reflectorName, char 
 void DStarTab::onConnectFinished(bool ok, QString error, QString reflectorName, char targetModule, QString note,
                                  bool txAllowed) {
     if (!ok) {
-        setBusy(false, "Connect failed: " + error);
-        m_connectButton->setStyleSheet(kErrorButtonStyle);
-        m_statusLabel->setStyleSheet(theme::errorLabelStyle());
+        setBusy(false, "Connect failed: " + error, DisplayPanel::Status::Error);
         QMessageBox::warning(this, "Connect failed", error);
         return;
     }
 
-    m_rpt1Label->setText("—");
-    m_rpt2Label->setText("—");
-    m_urCallLabel->setText("—");
-    m_myCallLabel->setText("—");
-    m_myCall2Label->setText("—");
-    m_txMessageLabel->setText("—");
+    clearHeaderFields();
 
     m_connectedReflectorName = reflectorName.isEmpty() ? "?" : reflectorName;
     m_connectedModule = targetModule;
@@ -588,7 +718,7 @@ void DStarTab::onConnectFinished(bool ok, QString error, QString reflectorName, 
     m_captureThread = std::thread(dextra::captureThread, m_vocoder.get(), &m_capture, m_client.get(),
                                    [this] { return m_pttActive.load(); });
     m_playbackThread = std::thread(audio::playbackThread, &m_playback, &m_rxQueue, &dextra::g_running, &m_recorder,
-                                   &m_autoLevel);
+                                   &m_autoLevel, 0);
     // run() returning by itself means the link is gone (a DPlus server
     // that went silent); disconnecting the rest of the session is then
     // the GUI thread's job.
@@ -609,7 +739,7 @@ void DStarTab::onConnectFinished(bool ok, QString error, QString reflectorName, 
                          ? QString("Connected to %1, all modules (listen only)").arg(m_connectedReflectorName)
                          : QString("Connected to %1, module %2").arg(m_connectedReflectorName).arg(QChar(targetModule));
     if (!note.isEmpty()) status += " \u2014 " + note;
-    setConnected(true, status);
+    setConnected(true, status, DisplayPanel::Status::Connected);
 }
 
 void DStarTab::startDisconnect() {
@@ -626,17 +756,11 @@ void DStarTab::disconnectWorker() {
 void DStarTab::onDisconnectFinished() {
     m_client.reset();
     m_dv.reset();
-    m_rpt1Label->setText("—");
-    m_rpt2Label->setText("—");
-    m_urCallLabel->setText("—");
-    m_myCallLabel->setText("—");
-    m_myCall2Label->setText("—");
-    m_txMessageLabel->setText("—");
+    // The header fields stay, like a radio's display, until the next
+    // connect.
     if (m_lostConnection) {
         m_lostConnection = false;
-        setConnected(false, "Connection to " + m_connectedReflectorName + " lost.");
-        m_connectButton->setStyleSheet(kErrorButtonStyle);
-        m_statusLabel->setStyleSheet(theme::errorLabelStyle());
+        setConnected(false, "Connection to " + m_connectedReflectorName + " lost.", DisplayPanel::Status::Error);
         return;
     }
     setConnected(false, "Disconnected.");
@@ -649,6 +773,12 @@ void DStarTab::onHeaderReceived(dextra::DStarHeader header) {
     m_myCallLabel->setText(QString::fromStdString(header.myCall));
     m_myCall2Label->setText(QString::fromStdString(header.myCall2));
     m_txMessageLabel->setText("—");
+    for (QLabel *label : {m_rpt1Label, m_rpt2Label, m_urCallLabel, m_myCallLabel, m_myCall2Label})
+        if (label->text().trimmed().isEmpty()) label->setText("—");
+    m_timeLabel->setText(QTime::currentTime().toString("HH:mm:ss") + "  \u2022  D-STAR");
+    m_rx.header();
+    m_display->setReceiving(true);
+    m_myCallLabel->setStyleSheet(QString("color: %1;").arg(m_display->talkingColor()));
     addLastHeardEntry(header);
 }
 
@@ -727,16 +857,18 @@ void DStarTab::setVolumes(int mic, int speaker) {
     m_playback.setGain(sliderToGain(speaker));
 }
 
-void DStarTab::setBusy(bool busy, const QString &status) {
+void DStarTab::setBusy(bool busy, const QString &status, DisplayPanel::Status kind) {
     m_busy = busy;
     m_reflectorCombo->setEnabled(!busy && !m_connected);
     m_targetModule->setEnabled(!busy && !m_connected);
-    m_statusLabel->setText(status);
+    m_display->setStatus(status, kind);
+    if (busy) m_connectButton->setState(ConnectButton::State::Changing);
+    else m_connectButton->setState(m_connected ? ConnectButton::State::On : ConnectButton::State::Off);
     updateConnectButtonEnabled();
     emit stateChanged();
 }
 
-void DStarTab::setConnected(bool connected, const QString &status) {
+void DStarTab::setConnected(bool connected, const QString &status, DisplayPanel::Status kind) {
     m_connected = connected;
     m_connectedStatus = connected ? status : QString();
     m_vocoderDown = false;
@@ -749,11 +881,55 @@ void DStarTab::setConnected(bool connected, const QString &status) {
         m_audioLevels->setRecording(false);
     }
     m_connectButton->setText(connected ? "Disconnect" : "Connect");
-    m_connectButton->setStyleSheet(connected ? kConnectedButtonStyle : "");
-    m_statusLabel->setStyleSheet(theme::statusLabelStyle());
     m_pttButton->setEnabled(connected && m_txAllowed);
-    if (!connected) m_pttButton->setChecked(false); // in case we disconnected mid-send
-    setBusy(false, status);
+    if (!connected) {
+        m_pttButton->setChecked(false); // in case we disconnected mid-send
+        m_display->setReceiving(false);
+        m_rx.reset();
+        m_myCallLabel->setStyleSheet(QString("color: %1;").arg(m_display->valueColor()));
+    }
+    setBusy(false, status, kind);
+    updateLinkText();
+}
+
+void DStarTab::updateLinkText() {
+    QString name;
+    char module = 0;
+    if (m_connected) {
+        name = m_connectedReflectorName;
+        module = m_connectedModule;
+    } else {
+        name = selectedReflectorName();
+        module = static_cast<char>(m_targetModule->currentData().toInt());
+        if (module == '*' && !selectedIsDPlus()) module = 0;
+    }
+    QString text = name.isEmpty() ? QString("—")
+                   : module == 0  ? name
+                   : module == '*' ? name + "  all modules"
+                                   : name + "  module " + QChar(module);
+    m_linkLabel->setText(text);
+    m_linkLabel->setStyleSheet(
+        QString("color: %1;").arg(m_connected ? m_display->valueColor() : m_display->dimColor()));
+}
+
+void DStarTab::clearHeaderFields() {
+    for (QLabel *label : {m_rpt1Label, m_rpt2Label, m_urCallLabel, m_myCallLabel, m_myCall2Label, m_txMessageLabel})
+        label->setText("—");
+    m_timeLabel->setText(" ");
+}
+
+// Follows the audio both ways: a pause mid-over turns the lamp off, and
+// the audio coming back turns it on again.
+void DStarTab::updateReceiving() {
+    bool on = !m_rx.overEnded();
+    if (on == m_display->receiving()) return;
+    m_display->setReceiving(on);
+    m_myCallLabel->setStyleSheet(QString("color: %1;").arg(on ? m_display->talkingColor() : m_display->valueColor()));
+}
+
+void DStarTab::setListStatus(const QString &text) {
+    m_listStatus->setText(text);
+    m_listStatus->setVisible(!text.isEmpty());
 }
 
 void DStarTab::updateVocoderStatus() {
@@ -766,8 +942,8 @@ void DStarTab::updateVocoderStatus() {
     bool down = !m_dv->isResponding();
     if (down == m_vocoderDown) return;
     m_vocoderDown = down;
-    m_statusLabel->setText(down ? m_connectedStatus + " — ThumbDV not responding" : m_connectedStatus);
-    m_statusLabel->setStyleSheet(down ? theme::errorLabelStyle() : theme::statusLabelStyle());
+    if (down) m_display->setStatus(m_connectedStatus + " — ThumbDV not responding", DisplayPanel::Status::Error);
+    else m_display->setStatus(m_connectedStatus, DisplayPanel::Status::Connected);
 }
 
 void DStarTab::updateConnectButtonEnabled() {
@@ -777,13 +953,15 @@ void DStarTab::updateConnectButtonEnabled() {
     updateModuleChoices();
     bool readyToConnect = !selectedHost().isEmpty() && selectedModule() != 0;
     m_connectButton->setEnabled(!m_busy && (m_connected || readyToConnect));
-    updateAddFavouriteEnabled();
+    updateFavouriteStar();
+    if (m_linkLabel && !m_connected) updateLinkText();
 }
 
-void DStarTab::updateAddFavouriteEnabled() {
-    if (!m_addFavouriteButton) return; // a selection signal fired mid-construction
+void DStarTab::updateFavouriteStar() {
+    if (!m_favouriteStar || !m_favouritesList) return; // a selection signal fired mid-construction
     bool ready = !selectedHost().isEmpty() && selectedModule() != 0;
-    m_addFavouriteButton->setEnabled(ready && !isFavourite(selectedReflectorName(), selectedModule()));
+    m_favouriteStar->setEnabled(ready);
+    m_favouriteStar->setOn(ready && isFavourite(selectedReflectorName(), selectedModule()));
 }
 
 bool DStarTab::isFavourite(const QString &reflectorName, char module) const {
@@ -799,7 +977,7 @@ bool DStarTab::isFavourite(const QString &reflectorName, char module) const {
 void DStarTab::addFavouriteItem(const QString &reflectorName, char module) {
     if (reflectorName.isEmpty() || ((module < 'A' || module > 'Z') && module != '*') || isFavourite(reflectorName, module))
         return;
-    auto *item = new QListWidgetItem(favouriteText(reflectorName, module));
+    auto *item = new QListWidgetItem("\u2605  " + favouriteText(reflectorName, module));
     item->setData(kFavouriteNameRole, reflectorName);
     item->setData(kFavouriteModuleRole, static_cast<int>(module));
     m_favouritesList->addItem(item);
@@ -808,7 +986,7 @@ void DStarTab::addFavouriteItem(const QString &reflectorName, char module) {
 void DStarTab::removeFavouriteItem(QListWidgetItem *item) {
     delete m_favouritesList->takeItem(m_favouritesList->row(item));
     saveFavourites();
-    updateAddFavouriteEnabled();
+    updateFavouriteStar();
 }
 
 void DStarTab::selectFavourite(const QString &reflectorName, char module) {
@@ -824,7 +1002,7 @@ void DStarTab::selectFavourite(const QString &reflectorName, char module) {
     }
     // Not in the current directory (removed since, or the list hasn't
     // loaded yet) -- say so rather than silently doing nothing.
-    m_statusLabel->setText(reflectorName + " isn't in the reflector list");
+    setListStatus(reflectorName + " isn't in the reflector list");
 }
 
 void DStarTab::loadFavourites() {

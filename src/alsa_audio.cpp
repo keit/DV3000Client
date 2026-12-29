@@ -223,10 +223,12 @@ bool PcmQueue::pop(short *pcm, int timeoutMs) {
 }
 
 void playbackThread(AlsaPcm *playback, PcmQueue *queue, const volatile std::sig_atomic_t *running,
-                    WavRecorder *recorder, AutoLevel *autoLevel) {
+                    WavRecorder *recorder, AutoLevel *autoLevel, int leadInFrames) {
     short pcm[SerialDV::MBE_AUDIO_BLOCK_SIZE];
     // Start "idle": nothing's been heard yet, so there's nothing to backfill.
     auto lastRealFrame = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+    int silenceFrames = 0;
+    using namespace std::chrono_literals;
 
     // Everything played also goes to the recorder (before the speaker
     // volume), which records it while the Record button is on.
@@ -242,7 +244,15 @@ void playbackThread(AlsaPcm *playback, PcmQueue *queue, const volatile std::sig_
             if (now - lastRealFrame >= std::chrono::milliseconds(500)) {
                 playback->restartIfStopped();
                 if (autoLevel) autoLevel->reset(); // a new over, maybe a different station
+                // Not recorded: only the speaker needs the cushion.
+                short silence[SerialDV::MBE_AUDIO_BLOCK_SIZE] = {};
+                for (int i = 0; i < leadInFrames; ++i) playback->write(silence);
             }
+            // Silence written since the last real frame, within this over:
+            // the speaker ran dry, which is what's heard as a blip.
+            if (silenceFrames > 0 && now - lastRealFrame < std::chrono::milliseconds(500) + silenceFrames * 20ms)
+                std::fprintf(stderr, "audio: playback ran dry mid-over, filled %d ms of silence\n", silenceFrames * 20);
+            silenceFrames = 0;
             lastRealFrame = now;
             if (autoLevel) autoLevel->process(pcm, SerialDV::MBE_AUDIO_BLOCK_SIZE);
             writeFrame(pcm);
@@ -278,6 +288,7 @@ void playbackThread(AlsaPcm *playback, PcmQueue *queue, const volatile std::sig_
             playback->runningLow(2 * SerialDV::MBE_AUDIO_BLOCK_SIZE)) {
             std::memset(pcm, 0, sizeof(pcm));
             writeFrame(pcm);
+            ++silenceFrames;
         }
     }
 }

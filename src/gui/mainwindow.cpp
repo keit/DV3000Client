@@ -13,7 +13,7 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPushButton>
-#include <QTabWidget>
+#include <QStackedWidget>
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -26,6 +26,7 @@
 #include "filelogging.h"
 #include "protocoltab.h"
 #include "settingsdialog.h"
+#include "transceiver.h"
 
 namespace {
 // The Getting Started page's FTDI latency section, which says which
@@ -117,6 +118,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
         tab->setAutoLevel(m_settings.autoLevel);
     }
 
+    connect(m_dmrTab, &DmrTab::settingsRequested, this, &MainWindow::openSettings);
+
     // Remember which network the DMR tab was on, to start there next time.
     connect(m_dmrTab, &DmrTab::networkChanged, this, [this](const QString &network) {
         if (network.isEmpty()) return;
@@ -124,24 +127,18 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
         m_settings.save();
     });
 
-    m_tabs = new QTabWidget;
-    m_tabs->addTab(m_dstarTab, "D-Star");
-    m_tabs->addTab(m_dmrTab, "DMR");
-    m_tabs->addTab(m_ysfTab, "YSF");
+    m_pages = new QStackedWidget;
+    m_pages->addWidget(m_dstarTab);
+    m_pages->addWidget(m_dmrTab);
+    m_pages->addWidget(m_ysfTab);
 
-    // Keep the left/right border in the same place on both tabs: on a
-    // switch, the tab being shown takes the width the one being left had
-    // (which reflects wherever the user dragged it). Deferred a tick --
-    // the page being revealed hasn't been laid out at its real size yet,
-    // so its splitter can't take a width until it has.
-    connect(m_tabs, &QTabWidget::currentChanged, this, [this](int index) {
-        auto *from = qobject_cast<ProtocolTab *>(m_tabs->widget(m_currentTabIndex));
-        auto *to = qobject_cast<ProtocolTab *>(m_tabs->widget(index));
-        m_currentTabIndex = index;
-        if (!from || !to || from == to) return;
-        int width = from->leftPaneWidth();
-        QTimer::singleShot(0, to, [to, width] { to->setLeftPaneWidth(width); });
+    m_modeSwitch = new ModeSwitch;
+    connect(m_modeSwitch, &ModeSwitch::modeChanged, this, [this](const QString &mode) {
+        showMode(mode);
+        m_settings.mode = mode;
+        m_settings.save();
     });
+    showMode(m_settings.mode);
 
     // Deliberately loud (unlike the per-tab status lines): a slow latency
     // timer doesn't stop anything working, it just makes the audio choppy,
@@ -166,9 +163,9 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     layout->addWidget(m_latencyBanner);
     layout->addWidget(m_slowBanner);
     layout->addWidget(m_sharedBanner);
-    layout->addWidget(m_tabs);
+    layout->addWidget(m_pages);
     setCentralWidget(central);
-    resize(900, 480);
+    resize(1120, 680);
 
     qApp->installEventFilter(this);
     updateSettingsActionEnabled();
@@ -179,13 +176,37 @@ MainWindow::~MainWindow() {
 }
 
 ProtocolTab *MainWindow::currentProtocolTab() const {
-    return qobject_cast<ProtocolTab *>(m_tabs->currentWidget());
+    return qobject_cast<ProtocolTab *>(m_pages->currentWidget());
+}
+
+void MainWindow::showMode(const QString &mode) {
+    auto *from = currentProtocolTab();
+    ProtocolTab *to = mode == "dmr" ? static_cast<ProtocolTab *>(m_dmrTab)
+                      : mode == "ysf" ? static_cast<ProtocolTab *>(m_ysfTab)
+                                      : static_cast<ProtocolTab *>(m_dstarTab);
+    m_modeSwitch->setMode(mode == "dmr" || mode == "ysf" ? mode : "dstar");
+    m_pages->setCurrentWidget(to);
+    // The one mode switch moves to the top of the showing page's controls.
+    if (QVBoxLayout *slot = to->modeSwitchSlot()) {
+        slot->addWidget(m_modeSwitch);
+        m_modeSwitch->show();
+    }
+    // Keep the left/right border in the same place on pages that share a
+    // layout: the page being shown takes the width the one being left had
+    // (which reflects wherever the user dragged it). Deferred a tick --
+    // the page being revealed hasn't been laid out at its real size yet,
+    // so its splitter can't take a width until it has. Pages without one
+    // (the D-Star page's transceiver layout) report 0.
+    if (!from || from == to) return;
+    int width = from->leftPaneWidth();
+    if (width <= 0) return;
+    QTimer::singleShot(0, to, [to, width] { to->setLeftPaneWidth(width); });
 }
 
 bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
     if (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease) {
         auto *ke = static_cast<QKeyEvent *>(event);
-        // Space toggles PTT on whichever tab is currently active, except:
+        // Space toggles PTT on whichever page is showing, except:
         // while actually typing in that tab's search/entry field, where it
         // needs to type a literal space; and while that tab's Connect/
         // Disconnect button has focus, where it should do what a focused
@@ -281,4 +302,5 @@ void MainWindow::updateSettingsActionEnabled() {
     bool busy = false;
     for (ProtocolTab *tab : m_protocolTabs) busy = busy || tab->isActiveOrBusy();
     m_settingsAction->setEnabled(!busy);
+    m_modeSwitch->setLocked(busy);
 }

@@ -8,6 +8,8 @@
 #include <QCompleter>
 #include <QDir>
 #include <QFile>
+#include <QFrame>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QJsonArray>
@@ -23,6 +25,7 @@
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSplitter>
+#include <QStackedWidget>
 #include <QTimer>
 #include <QStandardPaths>
 #include <QTableWidget>
@@ -40,11 +43,8 @@
 #include "theme.h"
 
 namespace {
-// Same palette as DStarTab -- kept as a separate copy rather than shared
-// constants, since the two tabs are otherwise independent and this is the
-// only thing they'd share.
-const char *kConnectedButtonStyle = "background-color: #4CAF50; color: white;";
-const char *kErrorButtonStyle = "background-color: #f44336; color: white;";
+// PTT while sending, and Scan while scanning: the same "on-air" orange
+// as DStarTab's PTT.
 const char *kSendingButtonStyle = "background-color: #ff9800; color: white;";
 
 constexpr int kFavouriteIdRole = Qt::UserRole;
@@ -63,7 +63,7 @@ QString favouritesFilePath(const QString &network) {
 DmrTab::DmrTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(parent), m_settings(settings) {
     m_talkgroupModel = new TalkgroupListModel(this);
     connect(m_talkgroupModel, &TalkgroupListModel::refreshFailed, this, [this](const QString &error) {
-        m_statusLabel->setText("Talkgroup list: " + error + " (showing built-in list only)");
+        setListStatus("Talkgroup list: " + error + " (showing built-in list only)");
     });
 
     // Same editable-combo-with-completer pattern as DStarTab's reflector
@@ -83,7 +83,7 @@ DmrTab::DmrTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(paren
     // fully collapsed). A fixed contents-length keeps the combo's width
     // independent of what's in the directory.
     m_talkgroupCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    m_talkgroupCombo->setMinimumContentsLength(15);
+    m_talkgroupCombo->setMinimumContentsLength(8);
     // setMinimumContentsLength() alone only bounds the combo's *preferred*
     // width -- under Qt's default sizing, a QComboBox's minimumSizeHint()
     // tracks that same preferred width 1:1 (no smaller floor exists on its
@@ -112,10 +112,21 @@ DmrTab::DmrTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(paren
     completer->popup()->setStyleSheet(theme::contentBackground("QAbstractItemView"));
     m_talkgroupCombo->setCompleter(completer);
 
+    // Wider than the sidebar's field, so names fit.
+    completer->popup()->setMinimumWidth(360);
+
     connect(m_talkgroupCombo->lineEdit(), &QLineEdit::textChanged, this, [this] {
         m_talkgroup.store(currentTalkgroupId());
         updatePttButtonEnabled();
+        updateFavouriteStar();
+        updateDisplayTarget();
     });
+    // A definite pick: from the popup, or Return after typing a number.
+    // Queued so the line edit holds the picked text by then.
+    connect(completer, qOverload<const QString &>(&QCompleter::activated), this, &DmrTab::commitTalkgroup,
+            Qt::QueuedConnection);
+    connect(m_talkgroupCombo->lineEdit(), &QLineEdit::returnPressed, this, &DmrTab::commitTalkgroup,
+            Qt::QueuedConnection);
 
     // Group vs Private call -- see the header comment on m_privateCallCheck.
     // When checked, the combo above is read as a target DMR ID instead of
@@ -124,10 +135,12 @@ DmrTab::DmrTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(paren
     connect(m_privateCallCheck, &QCheckBox::toggled, this, [this](bool privateCall) {
         m_privateCall.store(privateCall);
         updateTalkgroupPlaceholder();
+        updateFavouriteStar();
+        updateDisplayTarget();
         // Deliberately not resubscribing here -- see resubscribeIfOpenTerminal().
     });
 
-    m_connectButton = new QPushButton("Connect");
+    m_connectButton = new ConnectButton;
     connect(m_connectButton, &QPushButton::clicked, this, &DmrTab::onConnectClicked);
 
     // Toggle, not press-and-hold -- see DStarTab's identical PTT button
@@ -140,53 +153,42 @@ DmrTab::DmrTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(paren
         m_pttActive.store(sending);
         m_pttButton->setText(sending ? "Sending (click to stop)" : "PTT to send");
         m_pttButton->setStyleSheet(sending ? kSendingButtonStyle : "");
+        m_display->setTransmitting(sending);
         // Captured here (GUI thread, at the exact moment PTT goes down)
         // rather than read back from the capture thread -- at this instant
         // the combo box's current value is exactly what captureThread is
         // about to read and use for this transmission (see m_talkgroup's
         // own comment on why the two threads don't share the widget
-        // directly). Stays showing this after PTT releases -- see
-        // m_activeTalkgroupLabel's comment for why that's the right
-        // "current TG" to keep displayed.
+        // directly). On TGIF this is what joins the talkgroup.
         if (sending) {
-            setActiveSubscription(currentTalkgroupId(), m_privateCall.load());
-            // Open DMR Terminal only -- PTT is an explicit action, so
-            // (unlike typing in the combo) it's a reasonable trigger to
-            // also make sure RX follows whatever was just keyed up to.
-            resubscribeIfOpenTerminal();
+            if (m_rewindClient) resubscribeIfOpenTerminal(); // a box typed into but never committed
+            else setActiveSubscription(currentTalkgroupId(), m_privateCall.load());
         }
     });
 
-    m_statusLabel = new QLabel("Disconnected.");
-    m_statusLabel->setStyleSheet(theme::statusLabelStyle());
-    m_activeTalkgroupLabel = new QLabel("Current subscription: None");
-    m_activeTalkgroupLabel->setStyleSheet(theme::subscriptionLabelStyle());
-    // A QLabel's minimum width is its full text width, so a long status
-    // ("Connected to 5051.master...") or subscription line would raise the
-    // left panel's minimum and squeeze the splitter. Ignored lets these
-    // clip instead of dictating the panel's width.
-    m_statusLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    m_activeTalkgroupLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    // Scanning lists every talkgroup: wrap onto more lines rather than clip.
-    m_activeTalkgroupLabel->setWordWrap(true);
-
-    m_unsubscribeButton = new QPushButton("Unsubscribe");
-    m_unsubscribeButton->setEnabled(false);
-    m_unsubscribeButton->setFixedWidth(m_unsubscribeButton->sizeHint().width());
-    connect(m_unsubscribeButton, &QPushButton::clicked, this, &DmrTab::unsubscribeCurrent);
-
-    m_addFavouriteButton = new QPushButton("Add to favourites");
-    m_addFavouriteButton->setEnabled(false);
-    m_addFavouriteButton->setFixedWidth(m_addFavouriteButton->sizeHint().width());
-    connect(m_addFavouriteButton, &QPushButton::clicked, this, [this] {
-        addFavouriteItem(m_activeId, m_activePrivate);
+    // ☆/★ for what's in the talkgroup box.
+    m_favouriteStar = new FavouriteStar;
+    m_favouriteStar->setEnabled(false);
+    connect(m_favouriteStar, &QToolButton::clicked, this, [this] {
+        uint32_t id = currentTalkgroupId();
+        bool privateCall = m_privateCall.load();
+        if (id == 0) return;
+        for (int i = 0; i < m_favouritesList->count(); i++) {
+            QListWidgetItem *item = m_favouritesList->item(i);
+            if (item->data(kFavouriteIdRole).toUInt() == id && item->data(kFavouritePrivateRole).toBool() == privateCall) {
+                removeFavouriteItem(item);
+                return;
+            }
+        }
+        addFavouriteItem(id, privateCall);
         saveFavourites();
-        updateAddFavouriteEnabled();
+        updateFavouriteStar();
     });
 
-    // Picking an entry loads it into the talkgroup combo (and the Private
-    // call checkbox) so PTT uses it. itemClicked rather than currentItem
-    // Changed so re-clicking the already-current entry still applies it.
+    // Picking an entry loads it into the talkgroup box (and the Private
+    // call checkbox) and, while connected, subscribes. itemClicked rather
+    // than currentItemChanged so re-clicking the current entry still
+    // applies it.
     m_favouritesList = new QListWidget;
     m_favouritesList->setStyleSheet(theme::contentBackground("QListWidget"));
     auto applyFavourite = [this](QListWidgetItem *item) {
@@ -230,6 +232,25 @@ DmrTab::DmrTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(paren
         if (QListWidgetItem *item = m_favouritesList->currentItem()) removeFavouriteItem(item);
     });
 
+    auto *emptyHint = new QLabel("Pick a talkgroup, then click \u2606 to add it here.");
+    emptyHint->setWordWrap(true);
+    emptyHint->setAlignment(Qt::AlignCenter);
+    emptyHint->setEnabled(false);
+    emptyHint->setMargin(12);
+    m_favouritesStack = new QStackedWidget;
+    m_favouritesStack->addWidget(m_favouritesList);
+    m_favouritesStack->addWidget(emptyHint);
+    auto showHintWhenEmpty = [this] { m_favouritesStack->setCurrentIndex(m_favouritesList->count() ? 0 : 1); };
+    connect(m_favouritesList->model(), &QAbstractItemModel::rowsInserted, this, showHintWhenEmpty);
+    connect(m_favouritesList->model(), &QAbstractItemModel::rowsRemoved, this, showHintWhenEmpty);
+    m_favouritesStack->setCurrentIndex(1);
+
+    m_listStatus = new QLabel;
+    m_listStatus->setWordWrap(true);
+    m_listStatus->setEnabled(false);
+    m_listStatus->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_listStatus->hide();
+
     // Callsign column shows "CALLSIGN (id)" via m_dmrIdDirectory (fetched
     // below), or just the id if that lookup hasn't loaded yet or doesn't
     // have this particular one. Talkgroup column similarly resolves a name
@@ -244,28 +265,30 @@ DmrTab::DmrTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(paren
     m_lastHeardTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
     m_lastHeardTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
     m_lastHeardTable->setStyleSheet(theme::contentBackground("QTableWidget"));
-    // Double-click a call to reply on its talkgroup (leaving scan if on).
+    m_lastHeardTable->setToolTip("Double-click a call to reply on its talkgroup");
+    // Double-click a call to reply on its talkgroup (leaving scan if on);
+    // a private call to us is answered with a private call back.
     connect(m_lastHeardTable, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
         QTableWidgetItem *tg = m_lastHeardTable->item(row, 2);
-        if (!tg) return;
-        uint32_t id = tg->data(Qt::UserRole).toUInt();
-        if (id == 0) return;
-        if (m_scanning) {
-            stopScanOn(id);
+        QTableWidgetItem *from = m_lastHeardTable->item(row, 1);
+        if (!tg || !from) return;
+        uint32_t dst = tg->data(Qt::UserRole).toUInt();
+        uint32_t src = from->data(Qt::UserRole).toUInt();
+        if (dst == 0) return;
+        if (dst == m_settings.dmrId && src != 0 && m_network == "brandmeister") {
+            selectFavourite(src, true);
+        } else if (m_scanning) {
+            stopScanOn(dst);
         } else {
-            m_privateCallCheck->setChecked(false);
-            m_talkgroupCombo->lineEdit()->setText(displayTalkgroup(id));
+            selectFavourite(dst, false);
         }
     });
-
-    auto *tgRow = new QHBoxLayout;
-    tgRow->addWidget(new QLabel("Talkgroup:"));
-    tgRow->addWidget(m_talkgroupCombo, 1);
-    tgRow->addWidget(m_privateCallCheck);
 
     m_scanButton = new QPushButton("Scan");
     m_scanButton->setCheckable(true);
     m_scanButton->setEnabled(false);
+    m_scanButton->setMinimumHeight(m_connectButton->minimumHeight());
+    m_scanButton->setFixedWidth(QFontMetrics(m_scanButton->font()).horizontalAdvance("Scanning") + 36);
     m_scanButton->setToolTip("Listen to all favourites ticked for scanning (BrandMeister). PTT is off while scanning;\n"
                              "turning Scan off puts the talkgroup of the last call heard in the talkgroup box.");
     connect(m_scanButton, &QPushButton::toggled, this, [this](bool on) {
@@ -273,37 +296,178 @@ DmrTab::DmrTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(paren
         else stopScanOn(m_lastHeardTalkgroup);
     });
 
-    auto *bottomRow = new QHBoxLayout;
-    bottomRow->addWidget(m_connectButton);
-    bottomRow->addWidget(m_scanButton);
-    bottomRow->addWidget(m_statusLabel, 1);
-
-    auto *layout = new QVBoxLayout;
+    // Changing network while connected reconnects to the new one.
     m_networkCombo = new QComboBox;
     connect(m_networkCombo, &QComboBox::currentIndexChanged, this, [this] {
+        bool live = m_connected && !m_busy;
         applyNetwork(m_networkCombo->currentData().toString());
         emit networkChanged(m_network);
+        if (live && m_network != m_connectedNetwork && !m_network.isEmpty()) {
+            m_reconnect = true;
+            m_unlinkOnDisconnect = m_connectedNetwork == "tgif";
+            startDisconnect();
+        }
     });
+    m_setupButton = new QPushButton("Set up in Settings...");
+    m_setupButton->setToolTip("Set up a DMR network (ID, server, password) in Settings.");
+    connect(m_setupButton, &QPushButton::clicked, this, &DmrTab::settingsRequested);
+    auto *networkCell = new QHBoxLayout;
+    networkCell->setContentsMargins(0, 0, 0, 0);
+    networkCell->addWidget(m_networkCombo, 1);
+    networkCell->addWidget(m_setupButton, 1);
+
+    // ---- The display: network, subscription and the latest call.
+    m_display = new DisplayPanel("DMR");
+    m_networkLabel = m_display->value(1.45, true);
+    m_networkLabel->setFont([] {
+        QFont f;
+        f.setPointSizeF(f.pointSizeF() * 1.45);
+        f.setBold(true);
+        return f;
+    }());
+    m_networkLabel->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred); // its own width beside the server
+    m_serverLabel = m_display->secondary(1.0);
+    m_serverLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_targetCaption = m_display->fieldLabel("Talkgroup:");
+    m_targetLabel = m_display->value(1.6, true);
+    m_targetLabel->setFont([] {
+        QFont f;
+        f.setPointSizeF(f.pointSizeF() * 1.6);
+        f.setBold(true);
+        return f;
+    }());
+    m_targetLabel->setWordWrap(true);
+    m_fromLabel = m_display->value(3.4, true);
+    m_timeLabel = m_display->secondary(1.15);
+    m_dmrIdLabel = m_display->value();
+    m_toLabel = m_display->value();
+    m_toLabel->setFont([] {
+        QFont f;
+        f.setPointSizeF(f.pointSizeF() * 1.15);
+        f.setBold(true);
+        return f;
+    }());
+
+    auto *top = new QGridLayout;
+    top->setHorizontalSpacing(12);
+    top->setVerticalSpacing(10);
+    top->addWidget(m_display->fieldLabel("Network:"), 0, 0, Qt::AlignBaseline);
     auto *networkRow = new QHBoxLayout;
-    networkRow->addWidget(new QLabel("Network:"));
-    networkRow->addWidget(m_networkCombo, 1);
+    networkRow->setSpacing(12);
+    networkRow->addWidget(m_networkLabel, 0, Qt::AlignBaseline);
+    networkRow->addWidget(m_serverLabel, 1, Qt::AlignBaseline);
+    top->addLayout(networkRow, 0, 1);
+    top->addWidget(m_targetCaption, 1, 0, Qt::AlignBaseline);
+    top->addWidget(m_targetLabel, 1, 1, Qt::AlignBaseline);
+    top->setColumnStretch(1, 1);
 
-    layout->addLayout(networkRow);
-    layout->addLayout(tgRow);
-    auto *subscriptionRow = new QHBoxLayout;
-    subscriptionRow->addStretch(1);
-    subscriptionRow->addWidget(m_unsubscribeButton);
-    subscriptionRow->addWidget(m_addFavouriteButton);
-    layout->addLayout(subscriptionRow);
-    layout->addLayout(bottomRow);
-    layout->addWidget(m_activeTalkgroupLabel);
-    layout->addWidget(new QLabel("Favourites:"));
-    layout->addWidget(m_favouritesList, 1);
+    auto *fromRow = new QGridLayout;
+    fromRow->setHorizontalSpacing(12);
+    fromRow->addWidget(m_display->fieldLabel("From:"), 0, 0, Qt::AlignBaseline);
+    fromRow->addWidget(m_fromLabel, 0, 1, Qt::AlignBaseline);
+    fromRow->setColumnStretch(1, 1);
 
-    // Mic/speaker volume, at the bottom so it's always in reach mid-QSO.
-    // Forwarded up (volumesChanged) so MainWindow can keep the D-Star
-    // tab's sliders and the saved settings in step.
-    m_audioLevels = new AudioLevelsPanel;
+    auto *grid = new QGridLayout;
+    grid->setHorizontalSpacing(14);
+    grid->setVerticalSpacing(8);
+    grid->addWidget(m_display->fieldLabel("DMR ID:"), 0, 0);
+    grid->addWidget(m_dmrIdLabel, 0, 1);
+    grid->addWidget(m_display->fieldLabel("To:"), 1, 0);
+    grid->addWidget(m_toLabel, 1, 1);
+    grid->setColumnStretch(1, 1);
+
+    QVBoxLayout *fields = m_display->fieldsLayout();
+    fields->addSpacing(4);
+    fields->addLayout(top);
+    fields->addSpacing(4);
+    fields->addWidget(m_display->line());
+    fields->addSpacing(6);
+    fields->addLayout(fromRow);
+    fields->addWidget(m_timeLabel);
+    fields->addSpacing(8);
+    fields->addLayout(grid);
+
+    // ---- Left: the controls.
+    auto *pickers = new QGridLayout;
+    pickers->setHorizontalSpacing(8);
+    pickers->setVerticalSpacing(10);
+    pickers->addWidget(new QLabel("Network:"), 0, 0, Qt::AlignRight);
+    pickers->addLayout(networkCell, 0, 1);
+    auto *tgRow = new QHBoxLayout;
+    tgRow->setSpacing(6);
+    tgRow->addWidget(m_talkgroupCombo, 1);
+    tgRow->addWidget(m_favouriteStar);
+    pickers->addWidget(new QLabel("Talkgroup:"), 1, 0, Qt::AlignRight);
+    pickers->addLayout(tgRow, 1, 1);
+    pickers->addWidget(m_privateCallCheck, 2, 1);
+    pickers->setColumnStretch(1, 1);
+
+    auto *connectRow = new QHBoxLayout;
+    connectRow->setSpacing(8);
+    connectRow->addWidget(m_connectButton, 1);
+    connectRow->addWidget(m_scanButton);
+
+    m_modeSwitchSlot = new QVBoxLayout;
+    m_modeSwitchSlot->setContentsMargins(0, 0, 0, 0);
+
+    auto *controls = new QVBoxLayout;
+    controls->setContentsMargins(14, 14, 14, 14);
+    controls->setSpacing(14);
+    controls->addLayout(m_modeSwitchSlot);
+    controls->addLayout(pickers);
+    controls->addLayout(connectRow);
+
+    auto *divider = new QFrame;
+    divider->setFrameShape(QFrame::HLine);
+    divider->setFrameShadow(QFrame::Sunken);
+
+    auto *favouritesHeading = new QLabel("Favourites");
+    QFont headingFont = favouritesHeading->font();
+    headingFont.setBold(true);
+    favouritesHeading->setFont(headingFont);
+
+    auto *favouritesLayout = new QVBoxLayout;
+    favouritesLayout->setContentsMargins(14, 10, 14, 10);
+    favouritesLayout->setSpacing(6);
+    favouritesLayout->addWidget(favouritesHeading);
+    favouritesLayout->addWidget(m_favouritesStack, 1);
+    favouritesLayout->addWidget(m_listStatus);
+
+    auto *sidebarLayout = new QVBoxLayout;
+    sidebarLayout->setContentsMargins(0, 0, 0, 0);
+    sidebarLayout->setSpacing(0);
+    sidebarLayout->addLayout(controls);
+    sidebarLayout->addWidget(divider);
+    sidebarLayout->addLayout(favouritesLayout, 1);
+
+    auto *sidebar = new QWidget;
+    sidebar->setLayout(sidebarLayout);
+    sidebar->setMinimumWidth(250);
+    sidebar->setMaximumWidth(360);
+
+    // ---- Right: display and Last Heard, then PTT and levels.
+    auto *lastHeardHeading = new QLabel("Last Heard");
+    lastHeardHeading->setFont(headingFont);
+    auto *lastHeardBox = new QWidget;
+    auto *lastHeardLayout = new QVBoxLayout(lastHeardBox);
+    lastHeardLayout->setContentsMargins(0, 0, 0, 0);
+    lastHeardLayout->setSpacing(8);
+    lastHeardLayout->addWidget(lastHeardHeading);
+    lastHeardLayout->addWidget(m_lastHeardTable, 1);
+    lastHeardBox->setMinimumWidth(260);
+
+    auto *displaySplitter = new QSplitter;
+    displaySplitter->setChildrenCollapsible(false);
+    displaySplitter->setHandleWidth(14);
+    displaySplitter->addWidget(m_display);
+    displaySplitter->addWidget(lastHeardBox);
+    displaySplitter->setStretchFactor(0, 3);
+    displaySplitter->setStretchFactor(1, 2);
+
+    // Mic/speaker volume, under PTT so it's always in reach mid-QSO.
+    // Forwarded up (volumesChanged) so MainWindow can keep the other
+    // pages' sliders and the saved settings in step.
+    m_audioLevels = new AudioLevelsPanel(AudioLevelsPanel::Style::Strip);
     connect(m_audioLevels, &AudioLevelsPanel::changed, this, [this](int mic, int speaker) {
         setVolumes(mic, speaker);
         emit volumesChanged(mic, speaker);
@@ -321,9 +485,15 @@ DmrTab::DmrTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(paren
         }
         if (startRecording(QString("DMR %1").arg(m_connectedNetwork == "brandmeister" ? "BrandMeister" : "TGIF")).isEmpty()) m_audioLevels->setRecording(false);
     });
-    layout->addWidget(m_audioLevels);
     makeLargePttButton(m_pttButton);
-    layout->addWidget(m_pttButton);
+
+    auto *right = new QWidget;
+    auto *rightLayout = new QVBoxLayout(right);
+    rightLayout->setContentsMargins(16, 16, 16, 16);
+    rightLayout->setSpacing(14);
+    rightLayout->addWidget(displaySplitter, 1);
+    rightLayout->addWidget(m_pttButton);
+    rightLayout->addWidget(m_audioLevels);
 
     // Level meters: peak of what the mic device is delivering and what's
     // going to the speaker (both after gain), polled from the AlsaPcm
@@ -337,20 +507,18 @@ DmrTab::DmrTab(const GuiSettings &settings, QWidget *parent) : ProtocolTab(paren
         int mic = m_capture.takePeak();
         m_audioLevels->updateLevels(m_pttActive.load() ? mic : 0, m_playback.takePeak());
         updateVocoderStatus();
+        updateReceiving();
     });
     levelTimer->start(50);
 
-    auto *leftPanel = new QWidget;
-    leftPanel->setLayout(layout);
-
-    // Same left-panel/Last-Heard split as DStarTab, for a consistent look
-    // across the two protocol tabs.
+    // Sidebar | radio.
     auto *splitter = new QSplitter;
-    m_splitter = splitter;
-    splitter->addWidget(leftPanel);
-    splitter->addWidget(m_lastHeardTable);
+    splitter->setChildrenCollapsible(false);
+    splitter->addWidget(sidebar);
+    splitter->addWidget(right);
     splitter->setStretchFactor(0, 0);
     splitter->setStretchFactor(1, 1);
+    splitter->setSizes({270, 900});
 
     auto *outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
@@ -411,15 +579,95 @@ void DmrTab::setActiveSubscription(uint32_t id, bool privateCall) {
     // for a private-call target (a subscriber ID, not a talkgroup).
     m_activeId = id;
     m_activePrivate = id != 0 && privateCall;
-    bool none = id == 0 || id == 4000;
-    m_activeTalkgroupLabel->setText(
-        "Current subscription: " + (none ? QString("None") : displayTalkgroup(id) + (privateCall ? " (private call)" : "")));
-    updateAddFavouriteEnabled();
-    updateUnsubscribeButtonEnabled();
+    // The last call shown was another subscription's.
+    if (id != m_shownSubscription || m_activePrivate != m_shownPrivate) clearCall();
+    m_shownSubscription = id;
+    m_shownPrivate = m_activePrivate;
+    updateDisplayTarget();
 }
 
-void DmrTab::updateAddFavouriteEnabled() {
-    m_addFavouriteButton->setEnabled(m_activeId != 0 && !isFavourite(m_activeId, m_activePrivate));
+void DmrTab::updateFavouriteStar() {
+    if (!m_favouriteStar || !m_favouritesList) return; // mid-construction
+    uint32_t id = currentTalkgroupId();
+    m_favouriteStar->setEnabled(id != 0);
+    m_favouriteStar->setOn(id != 0 && isFavourite(id, m_privateCall.load()));
+}
+
+void DmrTab::updateDisplayTarget() {
+    if (!m_display) return; // mid-construction
+    QString network = m_connected ? m_connectedNetwork : m_network;
+    m_networkLabel->setText(network == "brandmeister" ? "BrandMeister" : network == "tgif" ? "TGIF" : "\u2014");
+    m_serverLabel->setText(m_connected ? (m_connectedNetwork == "brandmeister" ? m_settings.bmServer : m_settings.tgifServer)
+                                       : QString());
+    m_targetCaption->setText(m_scanning ? "Scanning:" : "Talkgroup:");
+    QString target;
+    if (m_scanning) {
+        QStringList ids;
+        for (uint32_t id : m_scanSubscribed) ids << QString::number(id);
+        target = ids.join(", ");
+    } else if (m_connected) {
+        // What's subscribed (BrandMeister), or last transmitted to (TGIF).
+        bool none = m_activeId == 0 || m_activeId == 4000;
+        target = none ? QString("None") : displayTalkgroup(m_activeId) + (m_activePrivate ? " (private call)" : "");
+    } else {
+        // Not connected: what Connect would join.
+        uint32_t id = currentTalkgroupId();
+        target = id == 0 ? QString("\u2014")
+                 : m_privateCall.load() ? QString::number(id) + " (private call)"
+                                        : displayTalkgroup(id);
+    }
+    m_targetLabel->setText(target);
+    QString color = m_connected ? m_display->valueColor() : m_display->dimColor();
+    m_targetLabel->setStyleSheet(QString("color: %1;").arg(color));
+    m_networkLabel->setStyleSheet(QString("color: %1;").arg(color));
+}
+
+void DmrTab::showCall(uint32_t srcId, uint32_t dstId) {
+    auto it = m_dmrIdDirectory.constFind(srcId);
+    m_fromLabel->setText(it == m_dmrIdDirectory.constEnd() ? QString::number(srcId) : it.value());
+    m_fromLabel->setStyleSheet(QString("color: %1;").arg(m_display->talkingColor()));
+    m_timeLabel->setText(QTime::currentTime().toString("HH:mm:ss") + "  \u2022  DMR");
+    m_dmrIdLabel->setText(QString::number(srcId));
+    m_toLabel->setText(dstId == m_settings.dmrId ? QString::number(dstId) + " (you, private call)" : displayTalkgroup(dstId));
+    m_rx.header();
+    m_display->setReceiving(true);
+}
+
+void DmrTab::clearCall() {
+    if (!m_display) return;
+    for (QLabel *label : {m_fromLabel, m_dmrIdLabel, m_toLabel}) label->setText("\u2014");
+    m_timeLabel->setText(" ");
+    m_fromLabel->setStyleSheet(QString("color: %1;").arg(m_display->valueColor()));
+    m_display->setReceiving(false);
+    m_rx.reset();
+}
+
+// Follows the audio both ways: a pause mid-over turns the lamp off, and
+// the audio coming back turns it on again.
+void DmrTab::updateReceiving() {
+    bool on = !m_rx.overEnded();
+    if (on == m_display->receiving()) return;
+    m_display->setReceiving(on);
+    m_fromLabel->setStyleSheet(QString("color: %1;").arg(on ? m_display->talkingColor() : m_display->valueColor()));
+}
+
+void DmrTab::setListStatus(const QString &text) {
+    m_listStatus->setText(text);
+    m_listStatus->setVisible(!text.isEmpty());
+}
+
+void DmrTab::commitTalkgroup() {
+    uint32_t id = currentTalkgroupId();
+    if (id == 0 || !m_connected || m_busy) return;
+    if (m_scanning) {
+        if (!m_privateCall.load()) {
+            stopScanOn(id); // subscribes to it
+            return;
+        }
+        m_preScanTalkgroup = 0; // leave the scan for the box, not what came before
+        stopScanOn(0);
+    }
+    resubscribeIfOpenTerminal();
 }
 
 bool DmrTab::isFavourite(uint32_t id, bool privateCall) const {
@@ -443,6 +691,8 @@ void DmrTab::addFavouriteItem(uint32_t id, bool privateCall, bool monitor) {
         item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
         item->setCheckState(monitor ? Qt::Checked : Qt::Unchecked);
         item->setToolTip("Tick to include this talkgroup when scanning");
+    } else {
+        item->setText("\u2605  " + item->text());
     }
     m_favouritesList->addItem(item);
 }
@@ -450,12 +700,13 @@ void DmrTab::addFavouriteItem(uint32_t id, bool privateCall, bool monitor) {
 void DmrTab::removeFavouriteItem(QListWidgetItem *item) {
     delete m_favouritesList->takeItem(m_favouritesList->row(item));
     saveFavourites();
-    updateAddFavouriteEnabled();
+    updateFavouriteStar();
 }
 
 void DmrTab::selectFavourite(uint32_t id, bool privateCall) {
     m_privateCallCheck->setChecked(privateCall);
     m_talkgroupCombo->lineEdit()->setText(privateCall ? QString::number(id) : displayTalkgroup(id));
+    commitTalkgroup();
 }
 
 void DmrTab::loadFavourites() {
@@ -522,6 +773,8 @@ void DmrTab::applyNetwork(const QString &network) {
     if (tgif) m_privateCallCheck->setChecked(false);
     m_privateCallCheck->setEnabled(!tgif);
     updateTalkgroupPlaceholder();
+    m_networkCombo->setVisible(!network.isEmpty());
+    m_setupButton->setVisible(network.isEmpty());
 
     if (changed) {
         // Each network has its own favourites, and a subscription on one
@@ -529,12 +782,15 @@ void DmrTab::applyNetwork(const QString &network) {
         m_favouritesList->clear();
         loadFavourites();
         setActiveSubscription(0, false);
+        clearCall();
+        updateFavouriteStar();
     }
     updateConnectEnabled();
+    updateDisplayTarget();
     if (network.isEmpty() && !m_connected && !m_busy) {
-        m_statusLabel->setText("Set up a DMR network (ID, server, password) in Settings.");
+        m_display->setStatus("Set up a DMR network (ID, server, password) in Settings.", DisplayPanel::Status::Idle);
     } else if (changed && !m_connected && !m_busy) {
-        m_statusLabel->setText("Disconnected.");
+        m_display->setStatus("Disconnected.", DisplayPanel::Status::Idle);
     }
 }
 
@@ -543,14 +799,20 @@ void DmrTab::updateConnectEnabled() {
 }
 
 void DmrTab::updateTalkgroupPlaceholder() {
-    QString hint;
-    if (m_network == "tgif")
-        hint = "Talkgroup, e.g. 9990 (Parrot echo test) or a number/name to search...";
-    else if (m_privateCall.load())
-        hint = "Target DMR ID, e.g. 9990 (BrandMeister Parrot echo test)";
-    else
-        hint = "Talkgroup, e.g. 91 (World-wide) or a number/name to search...";
+    // Short, for the sidebar; the full hint is the tooltip.
+    QString hint, tip;
+    if (m_network == "tgif") {
+        hint = "Talkgroup, e.g. 9990...";
+        tip = "Talkgroup, e.g. 9990 (Parrot echo test) or a number/name to search; Return to pick a number";
+    } else if (m_privateCall.load()) {
+        hint = "Target DMR ID, e.g. 9990";
+        tip = "Target DMR ID, e.g. 9990 (BrandMeister Parrot echo test); Return to pick it";
+    } else {
+        hint = "Talkgroup, e.g. 91...";
+        tip = "Talkgroup, e.g. 91 (World-wide) or a number/name to search; Return to pick a number";
+    }
     m_talkgroupCombo->lineEdit()->setPlaceholderText(hint);
+    m_talkgroupCombo->setToolTip(tip);
 }
 
 uint32_t DmrTab::currentTalkgroupId() const {
@@ -574,10 +836,19 @@ void DmrTab::resubscribeIfOpenTerminal() {
         m_rewindClient->unsubscribe(m_subscribedTalkgroup, m_subscribedPrivate ? dmr::rewind::SessionType::PrivateVoice
                                                                                  : dmr::rewind::SessionType::GroupVoice);
     }
+    // 4000 is BrandMeister's "disconnect": nothing to subscribe to.
+    if (id == 4000 && !privateCall) {
+        m_subscribedTalkgroup = 0;
+        m_subscribedPrivate = false;
+        std::fprintf(stderr, "dmrtab: unsubscribed (TG 4000)\n");
+        setActiveSubscription(0, false);
+        return;
+    }
     m_rewindClient->subscribe(id, privateCall ? dmr::rewind::SessionType::PrivateVoice
                                                : dmr::rewind::SessionType::GroupVoice);
     m_subscribedTalkgroup = id;
     m_subscribedPrivate = privateCall;
+    std::fprintf(stderr, "dmrtab: subscribed to %s %u\n", privateCall ? "DMR ID" : "TG", id);
     // Unlike Homebrew (where this label tracks the last-transmitted TG,
     // since that's the only thing that actually determines RX there),
     // Open DMR Terminal's subscription genuinely is the current RX
@@ -607,8 +878,6 @@ void DmrTab::startConnect() {
         return;
     }
 
-    m_connectButton->setStyleSheet("");
-    m_statusLabel->setStyleSheet(theme::statusLabelStyle());
     m_connectedNetwork = m_network;
     setBusy(true, "Connecting to " + server + "...");
 
@@ -666,6 +935,13 @@ void DmrTab::connectWorker(GuiSettings settings, QString network) {
             this, [this, srcId, dstId]() { onHeaderReceived(srcId, dstId); }, Qt::QueuedConnection);
     };
 
+    // Decodes into the playback queue, noting each burst for the RX lamp.
+    auto voiceRxSink = [this, decode = dmr::makeVoiceRxHandler(m_vocoder.get(), &m_rxQueue)](
+                           const uint8_t *a, const uint8_t *b, const uint8_t *c) {
+        m_rx.frame();
+        decode(a, b, c);
+    };
+
     dmr::LinkResult result = dmr::LinkResult::Timeout;
 
     if (ok && openTerminal) {
@@ -675,16 +951,15 @@ void DmrTab::connectWorker(GuiSettings settings, QString network) {
             ok = false;
         } else {
             client->setIdentity(settings.dmrId, settings.bmPassword.toStdString(), "DV3000Client");
-            client->setVoiceRxSink(dmr::makeVoiceRxHandler(m_vocoder.get(), &m_rxQueue));
+            client->setVoiceRxSink(voiceRxSink);
             client->setHeaderSink(headerSink);
             result = client->link();
             if (result != dmr::LinkResult::Success) {
                 error = QString("Master rejected the connection: %1").arg(dmr::ToString(result));
                 ok = false;
             }
-            // No subscribe() here, even if the talkgroup field is filled
-            // in -- the first subscription happens at PTT-down (see
-            // resubscribeIfOpenTerminal()).
+            // The talkgroup box is subscribed to once connected, on the
+            // GUI thread (onConnectFinished()).
             m_rewindClient = client.get();
             m_client = std::move(client);
         }
@@ -712,7 +987,7 @@ void DmrTab::connectWorker(GuiSettings settings, QString network) {
             std::fprintf(stderr, "dmrtab: repeater ID %u (DMR ID %u%s)\n", repeaterId, settings.dmrId,
                          repeaterId == settings.dmrId ? "" : " + suffix");
             client->setIdentity(settings.dmrId, settings.tgifPassword.toStdString(), config, repeaterId);
-            client->setVoiceRxSink(dmr::makeVoiceRxHandler(m_vocoder.get(), &m_rxQueue));
+            client->setVoiceRxSink(voiceRxSink);
             client->setHeaderSink(headerSink);
             result = client->link();
             if (result != dmr::LinkResult::Success) {
@@ -739,9 +1014,7 @@ void DmrTab::connectWorker(GuiSettings settings, QString network) {
 
 void DmrTab::onConnectFinished(bool ok, QString error) {
     if (!ok) {
-        setBusy(false, "Connect failed: " + error);
-        m_connectButton->setStyleSheet(kErrorButtonStyle);
-        m_statusLabel->setStyleSheet(theme::errorLabelStyle());
+        setBusy(false, "Connect failed: " + error, DisplayPanel::Status::Error);
         QMessageBox::warning(this, "Connect failed", error);
         return;
     }
@@ -752,16 +1025,28 @@ void DmrTab::onConnectFinished(bool ok, QString error) {
         dmr::captureThread, m_vocoder.get(), &m_capture, m_client.get(), [this] { return m_talkgroup.load(); },
         [this] { return m_privateCall.load() ? dmr::CallType::Private : dmr::CallType::Group; },
         [this] { return m_pttActive.load(); });
+    // DMR's network delivers in bunches: pauses of ~375 ms mid-over are
+    // common on BrandMeister (measured on TG 44155: ~10 a minute, from
+    // every station, with the local link clean), each heard as a blip
+    // without a cushion. 440 ms rides them out.
+    constexpr int kDmrLeadInFrames = 22;
     m_playbackThread = std::thread(audio::playbackThread, &m_playback, &m_rxQueue, &dmr::g_running, &m_recorder,
-                                   &m_autoLevel);
+                                   &m_autoLevel, kDmrLeadInFrames);
     m_networkThread = std::thread([this] { m_client->run(); });
 
-    setConnected(true, "Connected to " + (m_connectedNetwork == "brandmeister" ? m_settings.bmServer : m_settings.tgifServer));
+    bool openTerminal = m_connectedNetwork == "brandmeister";
+    QString status = "Connected to " + (openTerminal ? m_settings.bmServer : m_settings.tgifServer);
+    // TGIF relays the talkgroup last transmitted to: there's no joining
+    // one without transmitting.
+    if (!openTerminal) status += ". Transmit to a talkgroup to join it.";
+    clearCall();
+    setConnected(true, status, DisplayPanel::Status::Connected);
+    // BrandMeister: straight onto the talkgroup box's target, if any.
+    if (openTerminal) resubscribeIfOpenTerminal();
 }
 
 void DmrTab::startDisconnect() {
     setBusy(true, "Disconnecting...");
-    m_unsubscribeButton->setEnabled(false); // see stopSessionBlocking()
     if (m_worker.joinable()) m_worker.join();
     m_worker = std::thread(&DmrTab::disconnectWorker, this);
 }
@@ -779,14 +1064,30 @@ void DmrTab::onDisconnectFinished() {
     m_dv.reset();
     setActiveSubscription(0, false);
     setConnected(false, "Disconnected.");
+    // The network was changed while connected: on to the new one.
+    m_unlinkOnDisconnect = false;
+    if (m_reconnect) {
+        m_reconnect = false;
+        if (!m_network.isEmpty()) startConnect();
+    }
 }
 
-void DmrTab::onHeaderReceived(uint32_t srcId, uint32_t dstId) { addLastHeardEntry(srcId, dstId); }
+void DmrTab::onHeaderReceived(uint32_t srcId, uint32_t dstId) {
+    // TGIF can come back with a talkgroup still linked from an earlier
+    // session: show the one the audio arrives on rather than none.
+    if (m_connected && m_connectedNetwork == "tgif" && !m_scanning && (m_activeId == 0 || m_activeId == 4000) &&
+        dstId != 0 && dstId != m_settings.dmrId)
+        setActiveSubscription(dstId, false);
+    addLastHeardEntry(srcId, dstId);
+    showCall(srcId, dstId);
+}
 
 void DmrTab::addLastHeardEntry(uint32_t srcId, uint32_t dstId) {
     m_lastHeardTable->insertRow(0);
     m_lastHeardTable->setItem(0, 0, new QTableWidgetItem(QTime::currentTime().toString("HH:mm:ss")));
-    m_lastHeardTable->setItem(0, 1, new QTableWidgetItem(displayCallsign(srcId)));
+    auto *fromItem = new QTableWidgetItem(displayCallsign(srcId));
+    fromItem->setData(Qt::UserRole, srcId);
+    m_lastHeardTable->setItem(0, 1, fromItem);
     auto *tgItem = new QTableWidgetItem(displayTalkgroup(dstId));
     tgItem->setData(Qt::UserRole, dstId);
     m_lastHeardTable->setItem(0, 2, tgItem);
@@ -809,15 +1110,22 @@ void DmrTab::stopSessionBlocking() {
     if (m_networkThread.joinable()) m_networkThread.join();
     // Open DMR Terminal only: drop the subscription explicitly rather
     // than relying on the server to clean it up after Close. Read here
-    // without the GUI thread's involvement -- startDisconnect() disables
-    // the Unsubscribe button first, and closeEvent() runs on the GUI
-    // thread itself, so nothing else touches these meanwhile.
+    // without the GUI thread's involvement -- nothing changes them while
+    // busy (commitTalkgroup() and PTT are off), and closeEvent() runs on
+    // the GUI thread itself.
     if (m_rewindClient && m_subscribedTalkgroup != 0) {
         m_rewindClient->unsubscribe(m_subscribedTalkgroup, m_subscribedPrivate ? dmr::rewind::SessionType::PrivateVoice
                                                                                  : dmr::rewind::SessionType::GroupVoice);
     }
     if (m_rewindClient)
         for (uint32_t id : m_scanSubscribed) m_rewindClient->unsubscribe(id, dmr::rewind::SessionType::GroupVoice);
+    if (m_client && m_unlinkOnDisconnect) {
+        // Header and terminator only, no voice: enough for TGIF to act on
+        // the destination, and nothing for anyone to hear.
+        uint32_t stream = m_client->beginVoiceTx(4000, dmr::CallType::Group);
+        m_client->endVoiceTx(stream);
+        std::fprintf(stderr, "dmrtab: sent TG 4000 to unlink from TGIF\n");
+    }
     if (m_client) m_client->disconnect();
     m_capture.close();
     m_playback.close();
@@ -842,19 +1150,20 @@ void DmrTab::setVolumes(int mic, int speaker) {
     m_playback.setGain(sliderToGain(speaker));
 }
 
-void DmrTab::setBusy(bool busy, const QString &status) {
+void DmrTab::setBusy(bool busy, const QString &status, DisplayPanel::Status kind) {
     m_busy = busy;
-    // Talkgroup only matters once PTT is pressed (chosen dynamically per
-    // transmission, not at connect time -- see the class comment), so it
-    // stays editable even mid-connection, and Connect never depends on it.
-    m_statusLabel->setText(status);
-    m_networkCombo->setEnabled(!busy && !m_connected);
+    // The talkgroup box stays editable while connected (a pick moves the
+    // subscription), and so does the network (a change reconnects).
+    m_display->setStatus(status, kind);
+    if (busy) m_connectButton->setState(ConnectButton::State::Changing);
+    else m_connectButton->setState(m_connected ? ConnectButton::State::On : ConnectButton::State::Off);
+    m_networkCombo->setEnabled(!busy);
     updateConnectEnabled();
     updateScanButtonEnabled();
     emit stateChanged();
 }
 
-void DmrTab::setConnected(bool connected, const QString &status) {
+void DmrTab::setConnected(bool connected, const QString &status, DisplayPanel::Status kind) {
     m_connected = connected;
     m_connectedStatus = connected ? status : QString();
     m_vocoderDown = false;
@@ -867,9 +1176,10 @@ void DmrTab::setConnected(bool connected, const QString &status) {
         m_audioLevels->setRecording(false);
     }
     m_connectButton->setText(connected ? "Disconnect" : "Connect");
-    m_connectButton->setStyleSheet(connected ? kConnectedButtonStyle : "");
-    m_statusLabel->setStyleSheet(theme::statusLabelStyle());
     if (!connected) {
+        m_display->setReceiving(false);
+        m_rx.reset();
+        m_fromLabel->setStyleSheet(QString("color: %1;").arg(m_display->valueColor()));
         m_pttButton->setChecked(false); // in case we disconnected mid-send
         m_scanning = false;
         m_scanSubscribed.clear();
@@ -877,9 +1187,9 @@ void DmrTab::setConnected(bool connected, const QString &status) {
         m_scanButton->setChecked(false);
     }
     updatePttButtonEnabled();
-    updateUnsubscribeButtonEnabled();
-    setBusy(false, status);
+    setBusy(false, status, kind);
     updateScanButtonEnabled();
+    updateDisplayTarget();
 }
 
 void DmrTab::updateVocoderStatus() {
@@ -892,8 +1202,8 @@ void DmrTab::updateVocoderStatus() {
     bool down = !m_dv->isResponding();
     if (down == m_vocoderDown) return;
     m_vocoderDown = down;
-    m_statusLabel->setText(down ? m_connectedStatus + " — ThumbDV not responding" : m_connectedStatus);
-    m_statusLabel->setStyleSheet(down ? theme::errorLabelStyle() : theme::statusLabelStyle());
+    if (down) m_display->setStatus(m_connectedStatus + " — ThumbDV not responding", DisplayPanel::Status::Error);
+    else m_display->setStatus(m_connectedStatus, DisplayPanel::Status::Connected);
 }
 
 void DmrTab::updatePttButtonEnabled() {
@@ -939,14 +1249,12 @@ void DmrTab::startScan() {
             m_scanSubscribed.push_back(id);
         }
         m_scanning = true;
+        clearCall();
         m_pttButton->setChecked(false);
         std::fprintf(stderr, "dmrtab: scanning %zu talkgroups\n", m_scanSubscribed.size());
     }
-    QStringList names;
-    for (uint32_t id : m_scanSubscribed) names << QString::number(id);
-    m_activeTalkgroupLabel->setText("Scanning: TG " + names.join(", "));
+    updateDisplayTarget();
     updatePttButtonEnabled();
-    updateUnsubscribeButtonEnabled();
     updateScanButtonEnabled();
 }
 
@@ -956,6 +1264,7 @@ void DmrTab::stopScanOn(uint32_t talkgroup) {
     m_scanSubscribed.clear();
     bool wasScanning = m_scanning;
     m_scanning = false;
+    if (wasScanning) clearCall();
     {
         QSignalBlocker block(m_scanButton);
         m_scanButton->setChecked(false);
@@ -979,21 +1288,9 @@ void DmrTab::stopScanOn(uint32_t talkgroup) {
         }
         if (m_subscribedTalkgroup == 0) setActiveSubscription(0, false);
         std::fprintf(stderr, "dmrtab: scan stopped, subscribed to %u\n", m_subscribedTalkgroup);
-        updateUnsubscribeButtonEnabled();
+            updateDisplayTarget();
     }
     updatePttButtonEnabled();
     updateScanButtonEnabled();
 }
 
-void DmrTab::updateUnsubscribeButtonEnabled() {
-    m_unsubscribeButton->setEnabled(m_rewindClient && m_subscribedTalkgroup != 0);
-}
-
-void DmrTab::unsubscribeCurrent() {
-    if (!m_rewindClient || m_subscribedTalkgroup == 0) return;
-    m_rewindClient->unsubscribe(m_subscribedTalkgroup, m_subscribedPrivate ? dmr::rewind::SessionType::PrivateVoice
-                                                                             : dmr::rewind::SessionType::GroupVoice);
-    m_subscribedTalkgroup = 0;
-    m_subscribedPrivate = false;
-    setActiveSubscription(0, false);
-}

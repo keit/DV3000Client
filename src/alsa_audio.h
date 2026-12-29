@@ -113,8 +113,14 @@ private:
 // sides' sessions can be stopped independently.
 // recorder, if given, gets everything played (see wav_recorder.h);
 // autoLevel, if given, levels received audio first (see auto_level.h).
+// leadInFrames: 20 ms frames of silence written ahead of each over's first
+// real frame, so the over plays with that much in hand against a network
+// that delivers in bunches (DMR) -- every over is heard that much later.
+// Done here rather than with ALSA's start threshold, which PipeWire's ALSA
+// plugin ignores (seen: playback running dry 190 ms into an over with a
+// 440 ms threshold).
 void playbackThread(AlsaPcm *playback, PcmQueue *queue, const volatile std::sig_atomic_t *running,
-                    WavRecorder *recorder, AutoLevel *autoLevel);
+                    WavRecorder *recorder, AutoLevel *autoLevel, int leadInFrames);
 
 // The capture loops' pacing guard. AlsaPcm::read() blocking for one 20ms
 // period is what normally paces a capture loop, but a stand-in device

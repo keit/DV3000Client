@@ -135,7 +135,7 @@ int main(int argc, char **argv) {
         });
 
     std::thread playThread;
-    if (!logOnly) playThread = std::thread(audio::playbackThread, &playback, &queue, &g_running, nullptr, nullptr);
+    if (!logOnly) playThread = std::thread(audio::playbackThread, &playback, &queue, &g_running, nullptr, nullptr, 0);
     client.run(&g_running);
     g_running = 0;
     client.disconnect();

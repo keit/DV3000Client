@@ -1,6 +1,18 @@
 #pragma once
 
-// DMR tab: connect to a Homebrew/MMDVM master (BrandMeister or otherwise)
+// DMR page, in the transceiver layout (see transceiver.h and DStarTab):
+// network, talkgroup, Connect/Scan and favourites on the left; the display
+// (network, subscription, the latest call) with Last Heard beside it on the
+// right, then PTT and the levels strip.
+//
+// Connect logs in and, on BrandMeister, subscribes to the talkgroup box at
+// once; a definite pick while connected (from the list, Return, a
+// favourite, a Last Heard double-click) moves the subscription, and
+// changing the network while connected reconnects to the new one. TGIF
+// (Homebrew) has no subscribe message -- it relays the talkgroup last
+// transmitted to -- so there the first transmission joins.
+//
+// Originally: connect to a Homebrew/MMDVM master (BrandMeister or otherwise)
 // using the DMR ID/password/server/color code from Settings, pick a
 // talkgroup per-transmission (DMR has no per-connection "reflector" the
 // way D-Star does -- see the project's protocol-roadmap notes on why
@@ -30,6 +42,7 @@
 #include "dvcontroller.h"
 #include "protocoltab.h"
 #include "settings.h"
+#include "transceiver.h"
 
 class AudioLevelsPanel;
 class QCheckBox;
@@ -38,6 +51,7 @@ class QLabel;
 class QListWidget;
 class QListWidgetItem;
 class QPushButton;
+class QStackedWidget;
 class QTableWidget;
 class TalkgroupListModel;
 
@@ -65,6 +79,8 @@ signals:
     // The user picked a different network in the combo -- MainWindow saves
     // it as the one to start on next time.
     void networkChanged(const QString &network);
+    // "Set up in Settings..." was clicked (no network configured yet).
+    void settingsRequested();
 
 private:
     void onConnectClicked();
@@ -90,8 +106,20 @@ private:
     // listed there (private-call target IDs, or an unlisted talkgroup).
     QString displayTalkgroup(uint32_t dstId) const;
 
-    void setBusy(bool busy, const QString &status);
-    void setConnected(bool connected, const QString &status);
+    void setBusy(bool busy, const QString &status, DisplayPanel::Status kind = DisplayPanel::Status::Busy);
+    void setConnected(bool connected, const QString &status, DisplayPanel::Status kind = DisplayPanel::Status::Idle);
+    // The display's Network and Talkgroup lines.
+    void updateDisplayTarget();
+    // The display's latest-call fields: shown for a header, cleared when
+    // the subscription changes (it was another talkgroup's).
+    void showCall(uint32_t srcId, uint32_t dstId);
+    void clearCall();
+    void updateReceiving();
+    void setListStatus(const QString &text);
+    // A definite talkgroup pick (list, Return, favourite, Last Heard): on
+    // BrandMeister while connected, subscribes to it; while scanning,
+    // leaves the scan for it.
+    void commitTalkgroup();
     // Polled with the level meters: while connected, flags a ThumbDV that
     // has stopped answering (e.g. an AMBEServer that went deaf) on the
     // status line, and clears it once it answers again.
@@ -102,7 +130,7 @@ private:
     // label (which shows 0 and 4000 as "None") and the Add-to-favourites
     // button (enabled for 4000 too, so it can be saved as a favourite).
     void setActiveSubscription(uint32_t id, bool privateCall);
-    void updateAddFavouriteEnabled();
+    void updateFavouriteStar();
     bool isFavourite(uint32_t id, bool privateCall) const;
     void addFavouriteItem(uint32_t id, bool privateCall, bool monitor = false);
     void removeFavouriteItem(QListWidgetItem *item);
@@ -158,12 +186,8 @@ private:
     // to type an arbitrary DMR ID for a private call, so there's no way
     // to tell "still typing" from "done", and no list to validate a
     // private-call target against. Only called from an explicit user
-    // action: PTT-down.
+    // action: Connect, a definite pick (commitTalkgroup()), PTT-down.
     void resubscribeIfOpenTerminal();
-    // Drops the current Open DMR Terminal subscription (if any) and
-    // resets "Current subscription" to None.
-    void unsubscribeCurrent();
-    void updateUnsubscribeButtonEnabled();
 
     GuiSettings m_settings;
 
@@ -177,28 +201,39 @@ private:
     // some network features (e.g. BrandMeister's Parrot echo test, ID
     // 9990) only respond to a genuine Private call.
     QCheckBox *m_privateCallCheck;
-    QPushButton *m_connectButton;
+    ConnectButton *m_connectButton;
     QPushButton *m_pttButton;
-    QLabel *m_statusLabel;
-    // BrandMeister has no persistent "connected to TG X" state -- the
-    // login is to the master, not a talkgroup, and (per the project's
-    // protocol-roadmap notes on skipping RPTO) it only relays a
-    // talkgroup's traffic to you after you've transmitted to it, the same
-    // "last used TG" convention real hotspots use. So your last-
-    // transmitted TG is effectively your current one for RX too; this
-    // label shows it, since it's otherwise invisible once PTT is released
-    // and the combo box may have since been edited to something else.
-    QLabel *m_activeTalkgroupLabel;
+    // In place of the network combo while no network is set up.
+    QPushButton *m_setupButton;
+    DisplayPanel *m_display = nullptr;
+    QLabel *m_networkLabel = nullptr;
+    QLabel *m_serverLabel = nullptr;
+    QLabel *m_targetCaption = nullptr; // "Talkgroup:" or "Scanning:"
+    QLabel *m_targetLabel = nullptr;
+    QLabel *m_fromLabel = nullptr;
+    QLabel *m_timeLabel = nullptr;
+    QLabel *m_dmrIdLabel = nullptr;
+    QLabel *m_toLabel = nullptr;
+    QLabel *m_listStatus = nullptr;
+    RxActivity m_rx; // the RX lamp
+    // Set when the network is changed while connected: once the
+    // disconnect finishes, connect to the new one.
+    bool m_reconnect = false;
+    // Leaving TGIF for another network: key up on TG 4000 before logging
+    // out, so TGIF drops the talkgroup it keeps linked to this ID (it would
+    // otherwise still be linked on the next login). Set on the GUI thread
+    // before the disconnect worker starts, which reads it.
+    bool m_unlinkOnDisconnect = false;
     QTableWidget *m_lastHeardTable;
-    // The target shown in the "Current subscription" label (GUI thread
-    // only): what the last transmission went to. 0 = none.
+    // The display's current target (GUI thread only): what's subscribed
+    // (BrandMeister) or was last transmitted to (TGIF). 0 = none.
     uint32_t m_activeId = 0;
     bool m_activePrivate = false;
-    // Open DMR Terminal only -- stops receiving the current subscription
-    // (there's no such thing on Homebrew, where TG 4000 does that job).
-    // Enabled only while there's actually something subscribed.
-    QPushButton *m_unsubscribeButton;
-    QPushButton *m_addFavouriteButton;
+    // The subscription the display's last call belongs to: a change
+    // clears it.
+    uint32_t m_shownSubscription = 0;
+    bool m_shownPrivate = false;
+    FavouriteStar *m_favouriteStar = nullptr;
     QPushButton *m_scanButton = nullptr;
     bool m_scanning = false;
     std::vector<uint32_t> m_scanSubscribed;  // what startScan() subscribed to
@@ -210,7 +245,8 @@ private:
     // no call heard.
     uint32_t m_preScanTalkgroup = 0;
     bool m_preScanPrivate = false;
-    QListWidget *m_favouritesList;
+    QListWidget *m_favouritesList = nullptr;
+    QStackedWidget *m_favouritesStack = nullptr; // the list, or a hint while it's empty
     AudioLevelsPanel *m_audioLevels;
     // Fetched once in the background at construction (see
     // dmriddirectory.h) -- read-only after that fetch completes, so safe
@@ -237,7 +273,7 @@ private:
     // What m_rewindClient is currently subscribed to, so
     // resubscribeIfOpenTerminal() can unsubscribe it before subscribing
     // to something new -- GUI-thread-only (set by resubscribeIfOpenTerminal()
-    // at PTT-down, cleared by unsubscribeCurrent() and on disconnect).
+    // at PTT-down, cleared by TG 4000 and on disconnect).
     uint32_t m_subscribedTalkgroup = 0;
     bool m_subscribedPrivate = false;
     audio::PcmQueue m_rxQueue;

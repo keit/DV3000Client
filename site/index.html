@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DV3K Client</title>
-  <meta name="description" content="Linux desktop client for D-Star (XLX, XRF, REF, DPlus gateways), DMR and YSF (System Fusion), using a ThumbDV (AMBE-3000) for the vocoder.">
+  <meta name="description" content="Linux and macOS desktop client for D-Star (XLX, XRF, REF, DPlus gateways), DMR and YSF (System Fusion), using a ThumbDV (AMBE-3000) for the vocoder.">
   <link rel="icon" href="icons/dv3kclient-64.png">
   <link rel="stylesheet" href="style.css">
 </head>
@@ -23,15 +23,15 @@
 
   <main class="inner">
     <h1>DV3K Client</h1>
-    <p class="lead">A Linux desktop client for D-Star reflectors, DMR networks and YSF reflectors, using a
+    <p class="lead">A Linux and macOS desktop client for D-Star reflectors, DMR networks and YSF reflectors, using a
       ThumbDV (AMBE-3000) USB dongle for the voice codec.</p>
 
     <ul class="features">
       <li><strong>D-Star</strong>: XLX and XRF reflectors (DExtra), and REF reflectors and repeater gateways (DPlus), all in one searchable list. Listen to one module, or to all of them like a radio's Repeater Monitor.</li>
       <li><strong>DMR</strong> on <strong>BrandMeister</strong> (Open DMR Terminal) and <strong>TGIF</strong> (Homebrew), with talkgroup search, favourites, and talkgroup scanning on BrandMeister.</li>
       <li><strong>YSF</strong> (Yaesu System Fusion) reflectors in DN mode, searchable from the public list, with DG-ID for reflectors that have rooms.</li>
-      <li>Push-to-talk with your PC's microphone and speaker, level meters, and a Last Heard list.</li>
-      <li>Runs on a PC or a Raspberry Pi. The ThumbDV can be plugged into the same computer, or into a Raspberry Pi running AMBEServer.</li>
+      <li>One window laid out like a transceiver: a D-STAR / DMR / YSF switch, a display showing who's talking, push-to-talk with your computer's microphone and speaker, level meters, and a Last Heard list.</li>
+      <li>Runs on a PC, a Raspberry Pi or a Mac with Apple Silicon. The ThumbDV can be plugged into the same computer, or into a Raspberry Pi running AMBEServer.</li>
     </ul>
 
     <p>There's no software vocoder: you need a ThumbDV to transmit or hear anything.</p>
@@ -68,6 +68,27 @@ sudo apt install dv3kclient</code></pre>
 
     <p>The <strong>.deb</strong> installs DV3K Client and adds it to your app launcher; the
       <strong>AppImage</strong> is a single file that runs without installing.</p>
+
+    <p class="version" id="macos">macOS &middot; Mac with Apple Silicon</p>
+    <div class="downloads">
+      <div class="card">
+        <h3>Mac (Apple Silicon)</h3>
+        <p>M1 or later, macOS 14 Sonoma or newer.</p>
+        <a class="button" href="https://github.com/keit/DV3000Client/releases/latest/download/DV3KClient-macOS-arm64.zip">Download for Mac</a>
+      </div>
+    </div>
+
+    <ol>
+      <li>Unzip it and drag <strong>DV3K Client</strong> to <strong>Applications</strong>.</li>
+      <li>Open it. macOS says it can't check the app for malicious software: click
+        <strong>Done</strong>. The app is free and isn't registered with Apple (that takes a paid
+        developer membership), so macOS asks you to allow it once.</li>
+      <li>Open <strong>System Settings › Privacy &amp; Security</strong>, scroll down to the message
+        about DV3K Client and click <strong>Open Anyway</strong>, then confirm with your password.
+        From then on it opens like any other app.</li>
+    </ol>
+    <p>Allow microphone access when it asks. You can also build it yourself; see the
+      <a href="https://github.com/keit/DV3000Client#macos">README</a>.</p>
 
     <p>Then follow <a href="getting-started.html">Getting Started</a>
       (<a href="ja/getting-started.html" hreflang="ja" lang="ja">日本語</a>) to install it and set up

@@ -28,7 +28,7 @@
     <p class="lead">DV3K Client をインストールし、ThumbDV を接続してから、コールサインとネットワークの情報を設定します。</p>
 
     <h2 id="install">1. インストール</h2>
-    <p>DV3K Client は PC(x86_64)では Debian 12、Ubuntu 24.04 以降、Raspberry Pi では Pi 3 以降と 64 ビット版の Raspberry Pi OS(<em>デスクトップ付き</em>)で動きます。インストール方法は次の3つです。</p>
+    <p>DV3K Client は PC(x86_64)では Debian 12、Ubuntu 24.04 以降、Raspberry Pi では Pi 3 以降と 64 ビット版の Raspberry Pi OS(<em>デスクトップ付き</em>)、Mac では Apple シリコン搭載機(<a href="#install-mac">下記</a>)で動きます。Linux でのインストール方法は次の3つです。</p>
 
     <h3 id="install-apt">apt でインストール(おすすめ)</h3>
     <p><a href="https://keit.github.io/apt/">keit APT リポジトリ</a>を一度登録してからインストールします。新しいバージョンは通常のシステム更新で届きます。</p>
@@ -50,6 +50,10 @@ sudo apt install ./dv3kclient_*.deb</code></pre>
     <p>AppImage(PC は <code>x86_64</code>、Raspberry Pi は <code>aarch64</code>)は置いた場所からそのまま起動でき、アプリケーションランチャーには自動で追加されません。</p>
 
     <p>設定とログは <code>~/.config/DV3000Client</code> に保存され、.deb と AppImage で共通です。アプリを削除しても(<code>sudo apt remove dv3kclient</code>、または AppImage のファイルを削除)残ります。</p>
+
+    <h3 id="install-mac">Mac の場合</h3>
+    <p><a href="../#macos">ダウンロードページ</a>から Mac 用アプリ(Apple シリコン、macOS 14 Sonoma 以降)をダウンロードして展開し、<strong>DV3K Client</strong> を<strong>アプリケーション</strong>フォルダにドラッグします。このアプリは Apple に登録されていないため、初めて開くときに macOS がマルウェアの確認ができないと表示します。<strong>完了</strong>をクリックし、<strong>システム設定 › プライバシーとセキュリティ</strong>で DV3K Client についてのメッセージの横にある<strong>このまま開く</strong>をクリックしてください。この操作はバージョンごとに1回だけです。マイクへのアクセスを聞かれたら許可してください。</p>
+    <p>Mac では、以下の <strong>File › Settings</strong> は <strong>DV3K Client › 設定…</strong> になります。</p>
 
     <h2 id="thumbdv">2. ThumbDV の接続</h2>
     <p>ThumbDV をどこに接続しているかに応じて、該当する節に従ってください:</p>
@@ -86,7 +90,8 @@ sudo apt install ./dv3kclient_*.deb</code></pre>
 <pre><code>ls -l /dev/serial/by-id</code></pre>
       </li>
     </ol>
-    <p>DV3K Client は接続のたびに ThumbDV のレイテンシタイマーを自分で 1&nbsp;ms に設定します。まれにそれができなかった場合は、タブの上に黄色い警告が表示されます。<a href="#ftdi-latency-timer">下の udev ルール</a>が必要なのは、その場合だけです。</p>
+    <p>DV3K Client は接続のたびに ThumbDV のレイテンシタイマーを自分で 1&nbsp;ms に設定します。まれにそれができなかった場合は、ウィンドウ上部に黄色い警告が表示されます。<a href="#ftdi-latency-timer">下の udev ルール</a>が必要なのは、その場合だけです。</p>
+    <p><strong>Mac では</strong>設定は不要です。手順1は飛ばし、<strong>DV3K Client › 設定… › Devices</strong> で ThumbDV を選んでください(<code>/dev/cu.usbserial-…</code> として表示されます)。レイテンシタイマーはアプリが自分で設定します。</p>
 
     <h3 id="thumbdv-ambeserver">B. AMBEServer を動かす Raspberry Pi に接続した ThumbDV</h3>
     <p>Pi では PA7LIM 氏の <a href="https://www.pa7lim.nl/ambeserver-3000-for-linux/">AMBEServer 3000</a> を動かし、ThumbDV をネットワーク経由で使えるようにします。</p>
@@ -165,12 +170,13 @@ sudo udevadm control --reload-rules</code></pre>
       </li>
       <li><strong>Devices(デバイス):</strong> マイクとスピーカー(<strong>Test</strong> ボタンで確認できます)、および手順2の ThumbDV。</li>
     </ul>
-    <p>その後:</p>
+    <p>その後、サイドバー上部の <strong>D-STAR / DMR / YSF</strong> の切り替えでモードを選び:</p>
     <ul>
       <li><strong>D-Star:</strong> リフレクターとモジュールを選び、<strong>Connect</strong> をクリックします。</li>
-      <li><strong>DMR:</strong> ネットワークを選んで <strong>Connect</strong> をクリックし、トークグループを選びます。</li>
+      <li><strong>DMR:</strong> ネットワークとトークグループを選び、<strong>Connect</strong> をクリックします。BrandMeister ではすぐにそのトークグループが聞こえ、接続中に別のトークグループを選ぶとそちらに移ります。TGIF ではトークグループで一度送信すると参加できます。</li>
       <li><strong>YSF:</strong> リフレクターを選び <strong>Connect</strong> をクリックします(ルームのあるリフレクターでは DG-ID も設定。<a href="#ysf">下記</a>参照)。</li>
       <li><strong>PTT to send</strong>(またはスペースキー)で送信のオン・オフを切り替えます。</li>
+      <li>選択欄の隣の <strong>☆</strong> でお気に入りに追加できます。</li>
     </ul>
     <p>自分の声を確認するには Parrot を使います。BrandMeister では <strong>Private call</strong> にチェックを入れて <code>9990</code> を呼び出し、TGIF では TG <code>9990</code> へグループコールします。</p>
 
@@ -187,7 +193,7 @@ sudo udevadm control --reload-rules</code></pre>
     <h3 id="scan">トークグループのスキャン(BrandMeister)</h3>
     <ul>
       <li>スキャンしたいお気に入りのトークグループにチェックを入れ、<strong>Scan</strong> を押すと(スキャン中は <strong>Scanning</strong> と表示)、それらをまとめて受信できます。BrandMeister は一度に1つの通話だけを送ってくるので、音声は重なりません。</li>
-      <li>意図しないトークグループで送信しないよう、スキャン中は PTT が無効になります。応答するときは <strong>Scanning</strong> をもう一度押すと、最後に聞いた通話のトークグループがトークグループ欄に入り、そのまま PTT で送信できます。</li>
+      <li>意図しないトークグループで送信しないよう、スキャン中は PTT が無効になります。応答するときは <strong>Scanning</strong> をもう一度押すと、スキャン中に最後に聞いた通話のトークグループを購読し、そのまま PTT で送信できます。</li>
       <li>Last Heard の通話をダブルクリックすると、その通話のトークグループで同じことができます。</li>
     </ul>
 
@@ -200,7 +206,7 @@ sudo udevadm control --reload-rules</code></pre>
 
     <h2 id="help">うまく動かないときは</h2>
     <ul>
-      <li>ログは <code>~/.config/DV3000Client/dv3000client.log</code> にあります(<strong>Help › Log File Location</strong> でも確認できます)。</li>
+      <li>ログは <code>~/.config/DV3000Client/dv3000client.log</code>、Mac では <code>~/Library/Logs/DV3K Client/dv3kclient.log</code> にあります(<strong>Help › Log File Location</strong> でも確認できます)。</li>
       <li>音声が途切れる場合: <a href="#ftdi-latency-timer">レイテンシタイマー</a>、AMBEServer の場合は<a href="#wifi-powersave">Wi-Fi の省電力機能</a>と<a href="#wifi-scans">バックグラウンドスキャン</a>を確認してください。</li>
       <li>問題は <a href="https://github.com/keit/DV3000Client/issues">GitHub Issues</a> に、ログを添えて報告してください。</li>
     </ul>

@@ -2,8 +2,8 @@
 
 # DV3000Client
 
-A Linux desktop client for digital-voice radio reflectors and networks, built
-around a real **ThumbDV** (AMBE3000) USB dongle:
+A desktop client for Linux and macOS for digital-voice radio reflectors and
+networks, built around a real **ThumbDV** (AMBE3000) USB dongle:
 
 - **D-Star** via DExtra (XLX and XRF reflectors) and DPlus (REF reflectors
   and DPlus repeater gateways)
@@ -15,11 +15,16 @@ There is no software vocoder here. All AMBE encode/decode is done by the
 ThumbDV hardware over serial (through the vendored `serialDV` library), so
 you need the dongle to transmit or hear anything. Also, [xombe-stick](https://github.com/x0rro/xombe-stick) has been tested by JF2ANH and is working.
 
-The main program is a Qt6 GUI (`dv3kclient`) with a tab per protocol.
-The repo also builds a few command-line test tools (see below).
+The app is one window laid out like a transceiver: a **D-STAR / DMR / YSF**
+switch picks the mode, the sidebar holds what to connect to and your
+favourites, and a display shows who's talking, with Last Heard beside it.
+On Linux it's a Qt6 GUI (`dv3kclient`); on macOS a native SwiftUI app. Both
+run the same C++ protocol and audio core. The repo also builds a few
+command-line test tools (see below).
 
 **Download:** ready-made `.deb` and AppImage builds for x86_64 PCs and 64-bit
-Raspberry Pi, with setup instructions, are at <https://keit.github.io/DV3000Client/>.
+Raspberry Pi, and a macOS app for Apple Silicon Macs, with setup
+instructions, are at <https://keit.github.io/DV3000Client/>.
 On Debian, Ubuntu and Raspberry Pi OS you can also install from the
 [keit APT repository](https://keit.github.io/apt/) and get updates with your
 system updates. The rest of this README is
@@ -27,22 +32,23 @@ about building from source.
 
 ## Features
 
-- **D-Star tab:** searchable picker of XLX, XRF and REF reflectors and DPlus
+- **D-STAR:** searchable picker of XLX, XRF and REF reflectors and DPlus
   repeater gateways (live directories), module selection (or **All modules**
   to monitor a whole reflector or repeater), connect/disconnect, push-to-talk,
-  your TX message, last-received header and Last Heard list with each
+  your TX message, the last header received and Last Heard list with each
   station's module and TX message.
-- **DMR tab:** a network picker (BrandMeister or TGIF), searchable talkgroup
+- **DMR:** a network picker (BrandMeister or TGIF), searchable talkgroup
   picker for that network, group calls (plus private calls on BrandMeister),
-  current-subscription display, a favourites list per network, talkgroup
-  scanning on BrandMeister, Last Heard list with callsign and talkgroup-name
-  lookup.
-- **YSF tab:** searchable picker of YSF reflectors (live directory; type a
+  a favourites list per network, talkgroup scanning on BrandMeister, Last
+  Heard list with callsign and talkgroup-name lookup. On BrandMeister,
+  **Connect** subscribes to the talkgroup you picked, so there's no need to
+  key up first.
+- **YSF:** searchable picker of YSF reflectors (live directory; type a
   name or a reflector's number), connect/disconnect, push-to-talk, a DG-ID
   setting for reflectors with rooms, favourites, and a Last Heard list with
   each station's gateway, DG-ID and mode.
-- **Volume:** microphone and speaker sliders with level meters at the bottom
-  of every tab, adjustable mid-QSO. **Auto level** evens out how loud
+- **Volume:** microphone and speaker sliders with level meters under PTT,
+  adjustable mid-QSO. **Auto level** evens out how loud
   different stations are, and **Record** saves what you hear (see below).
 - **Settings:** callsign/DMR identity, the server and password for each DMR
   network, audio input/output device with test buttons (tone for output,
@@ -52,7 +58,8 @@ about building from source.
 
 ## Requirements
 
-- Linux (developed on Ubuntu; also used on a Raspberry Pi)
+- Linux (developed on Ubuntu; also used on a Raspberry Pi), or macOS 14
+  Sonoma or newer (see [macOS](#macos))
 - A ThumbDV USB dongle, either plugged into this machine or on another one
   running [AMBEServer 3000](https://www.pa7lim.nl/ambeserver-3000-for-linux/)
   (e.g. a Raspberry Pi), reached over UDP
@@ -92,7 +99,7 @@ The build produces these binaries in `build/`:
 
 | Binary               | Purpose                                                             |
 | -------------------- | ------------------------------------------------------------------- |
-| `dv3kclient`         | The Qt GUI (D-Star, DMR and YSF tabs)                               |
+| `dv3kclient`         | The Qt GUI (D-STAR, DMR and YSF)                                    |
 | `dextra_test`        | Command-line DExtra client, incl. live audio mode                   |
 | `dplus_test`         | Command-line DPlus client: listens and logs every stream            |
 | `ysf_test`           | Command-line YSF client: lists reflectors, listens, transmits a WAV |
@@ -119,7 +126,7 @@ ls -la /dev/serial/by-id
 **FTDI latency timer.** The ThumbDV uses an FTDI chip whose default 16 ms
 latency timer causes audio glitches (playback xruns, growing backlog). DV3K
 Client asks the driver for 1 ms itself each time it opens a ThumbDV plugged
-into the same machine, and shows a yellow warning above the tabs if that
+into the same machine, and shows a yellow warning at the top of the window if that
 didn't work. **You only need the udev rule below if you see that warning.**
 If your ThumbDV is behind AMBEServer, the rule goes on the machine running
 AMBEServer, not the one running DV3K Client. To set it to 1 ms permanently:
@@ -237,21 +244,25 @@ To start it from the desktop's application launcher instead (GNOME, KDE,
      (see [D-Star: REF reflectors and DPlus gateways](#d-star-ref-reflectors-and-dplus-gateways)); for DMR, your DMR
      ID and then, per network, that network's fields. Pick **BrandMeister** or
      **TGIF** in the _DMR network_ box to see and edit its fields. You can
-     fill in both; only networks with a server and password set appear on the
-     DMR tab. TGIF also has the ID suffix and location/description/URL
+     fill in both; only networks with a server and password set appear in
+     DMR's **Network** box. TGIF also has the ID suffix and location/description/URL
      fields. (Frequency, color code and time slot are RF-only, so they're
      fixed in the code rather than settings.)
    - **Devices:** audio input and output devices (use the Test buttons to
      confirm you picked the right ones) and the ThumbDV: either a local
      serial device, or a network host and port (see below).
-2. **D-Star tab:** pick a reflector, choose the target module, click
-   **Connect**.
-3. **DMR tab:** choose the **Network** (while disconnected), click
-   **Connect**, pick or type a talkgroup, then use **PTT to send**.
-4. **YSF tab:** pick a reflector (and, on a reflector with rooms, set the
+2. Pick the mode with the **D-STAR / DMR / YSF** switch at the top of the
+   sidebar (it's locked while connected).
+3. **D-STAR:** pick a reflector, choose the module, click **Connect**.
+4. **DMR:** choose the **Network**, pick or type a talkgroup, click
+   **Connect** (see [DMR notes](#dmr-notes)).
+5. **YSF:** pick a reflector (and, on a reflector with rooms, set the
    DG-ID; see [YSF](#ysf)), click **Connect**.
-5. **PTT to send** toggles transmit on and off (click it, or press the space
+6. **PTT to send** toggles transmit on and off (click it, or press the space
    bar when a text field isn't focused).
+
+The **☆** next to the picker adds what you've picked to **Favourites**
+(click again to remove it); click a favourite to pick it again.
 
 Settings can't be changed while a session is connected.
 
@@ -283,7 +294,7 @@ hotspots use for REF, which works a little differently:
 
 ### YSF
 
-The YSF tab connects to YSF reflectors, the network Yaesu System Fusion
+YSF mode connects to YSF reflectors, the network Yaesu System Fusion
 hotspots and gateways use, picked from the public YSF reflector list. It
 uses your callsign from Settings; there's nothing else to set up.
 
@@ -351,22 +362,31 @@ to check that the server answers.
   "DE 2621", ...), fetched from BrandMeister and cached for a day; you can
   also type a hostname such as `3101.master.brandmeister.network`.
 - **BrandMeister (Open DMR Terminal)** only delivers what you're subscribed
-  to. The client subscribes to the talkgroup in the box when you press PTT,
-  not when you connect; **Unsubscribe** (next to _Current
-  subscription_) drops it, and disconnecting unsubscribes automatically. For a
+  to. **Connect** subscribes to the talkgroup in the box, and picking another
+  one while connected -- from its list, a favourite, a call in Last Heard, or
+  typing a number and pressing Return -- moves the subscription there. The
+  display's _Talkgroup_ line shows what you're subscribed to. TG 4000
+  unsubscribes, and disconnecting unsubscribes automatically. For a
   **private call** (e.g. the Parrot echo test, ID 9990), tick **Private
-  call**; the talkgroup field is then a target DMR ID.
+  call**; the talkgroup field is then a target DMR ID. Double-clicking a
+  private call to you in Last Heard sets up a reply to its sender.
+- **Changing the network** while connected disconnects and connects to the
+  new one (on Linux; on macOS, disconnect first).
 - **Scanning** (BrandMeister): tick the favourite talkgroups to scan and press
   **Scan** -- the button reads **Scanning** -- to listen to all of them at once.
   BrandMeister passes one call at a time, so calls don't overlap. PTT is off
   while scanning, so you never transmit on a talkgroup you didn't mean to. To
-  reply, press **Scanning** again: the talkgroup of the last call you heard
-  goes in the talkgroup box, ready for PTT. Double-clicking a call in Last
-  Heard does the same for that call's talkgroup.
+  reply, press **Scanning** again: you're subscribed to the talkgroup of the
+  last call you heard during the scan (or, if you heard none, to what you had
+  before), ready for PTT. Double-clicking a call in Last Heard does the same
+  for that call's talkgroup.
 - **TGIF (Homebrew)** has no separate subscription step: you hear whichever
-  talkgroup you last transmitted on, which is what _Current subscription_
-  shows. TG 4000 is a "landing place" that passes no traffic (shown as
-  "None"). TGIF doesn't support private calls, so that checkbox is disabled;
+  talkgroup you last transmitted on, so key up once on a new talkgroup to
+  join it (the status line says so). The display's _Talkgroup_ line shows
+  it. TGIF keeps that talkgroup linked to your ID for a while even after you
+  disconnect, so you may hear it again when you reconnect. On Linux,
+  switching to another network while connected unlinks it first. TG 4000 is a "landing place" that passes
+  no traffic (shown as "None"). TGIF doesn't support private calls, so that checkbox is disabled;
   test with a **group** call to TG 9990 or 31000 (Parrot).
 - **DMR ID suffix** (TGIF): to run this client alongside another hotspot under
   the same DMR ID, enter a 2-digit suffix. It's appended to form a unique
@@ -435,6 +455,44 @@ The **Record** button in the Speaker box saves what you hear as WAV files in
 (**File > Open Recordings Folder** opens it). Your own transmissions aren't
 included.
 
+## macOS
+
+The macOS app needs a Mac with Apple Silicon (M1 or later) and macOS 14
+Sonoma or newer. It has the same modes, wording and window as the Linux app.
+
+**Installing the release.** Download `DV3KClient-macOS-arm64.zip` from the
+[releases page](https://github.com/keit/DV3000Client/releases), unzip it and
+drag **DV3K Client** to **Applications**. The app isn't registered with Apple
+(that needs a paid developer membership), so the first time you open it
+macOS says it can't check it for malicious software: click **Done**, then
+open **System Settings › Privacy & Security**, scroll to the message about DV3K
+Client and click **Open Anyway**. You only do this once per version.
+
+**Building it yourself** needs Xcode 16 or newer (or its command-line tools)
+and the submodules, as for Linux. The script builds a release, wraps it in
+`DV3K Client.app` and signs it; `--install` copies it to /Applications. An
+app you build yourself opens without the warning above.
+
+```sh
+git clone --recurse-submodules https://github.com/keit/DV3000Client.git
+cd DV3000Client
+macos/build-app.sh --install
+```
+
+Differences from Linux:
+
+- **ThumbDV:** pick it in **DV3K Client › Settings... › Devices** (it shows up as
+  `/dev/cu.usbserial-...`). No group membership or udev rule is needed: the
+  app sets the FTDI latency timer itself. AMBEServer works the same as on
+  Linux.
+- **Microphone:** allow access when macOS asks. If you said no, turn it on
+  for DV3K Client in **System Settings › Privacy & Security › Microphone**.
+- **Files:** settings are kept in the app's preferences
+  (`defaults read DV3KClient`); the log is
+  `~/Library/Logs/DV3K Client/dv3kclient.log` (**Help › Log File Location...**),
+  recordings go to `~/Music/DV3K Client/`, and the local reflector files are
+  described under [Files the GUI writes](#files-the-gui-writes).
+
 ## Command-line tools
 
 Examples; run any tool with no arguments for its usage line.
@@ -491,7 +549,9 @@ To test D-Star without touching the public network, build and run a local
 
 ```
 src/                  protocol clients, audio, DMR voice/FEC, CLI tools
-src/gui/              Qt GUI (main window, D-Star, DMR and YSF tabs, settings)
+src/gui/              Qt GUI (main window, D-STAR, DMR and YSF pages, settings)
+macos/                macOS app: SwiftUI front end, C++ bridge, app bundle script
+Package.swift         macOS build (SwiftPM), compiling the shared C++ core
 data/                 static fallback reflector list
 resources/            application icons (from the 1024px original) and Qt resource file
 scripts/              local xlxd test-reflector helper, desktop launcher install

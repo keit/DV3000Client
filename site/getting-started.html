@@ -29,9 +29,10 @@
       network details.</p>
 
     <h2 id="install">1. Install</h2>
-    <p>DV3K Client runs on a PC (x86_64) with Debian 12, Ubuntu 24.04 or newer, and on a
-      Raspberry Pi 3 or later with the 64-bit Raspberry Pi OS <em>with desktop</em>. Install it in
-      one of three ways:</p>
+    <p>DV3K Client runs on a PC (x86_64) with Debian 12, Ubuntu 24.04 or newer, on a
+      Raspberry Pi 3 or later with the 64-bit Raspberry Pi OS <em>with desktop</em>, and on a Mac
+      with Apple Silicon (<a href="#install-mac">below</a>). On Linux, install it in one of three
+      ways:</p>
 
     <h3 id="install-apt">With apt (recommended)</h3>
     <p>Add the <a href="https://keit.github.io/apt/">keit APT repository</a> once, then install.
@@ -61,6 +62,16 @@ sudo apt install ./dv3kclient_*.deb</code></pre>
     <p>Your settings and log live in <code>~/.config/DV3000Client</code>, shared by both, and are
       kept if you remove the app (<code>sudo apt remove dv3kclient</code>, or delete the
       AppImage).</p>
+
+    <h3 id="install-mac">On a Mac</h3>
+    <p>Download the Mac app from the <a href="./#macos">download page</a> (Apple Silicon, macOS 14
+      Sonoma or newer), unzip it and drag <strong>DV3K Client</strong> to
+      <strong>Applications</strong>. The first time you open it, macOS says it can't check the app
+      for malicious software, because it isn't registered with Apple: click <strong>Done</strong>,
+      then in <strong>System Settings › Privacy &amp; Security</strong> click <strong>Open
+      Anyway</strong> next to the message about DV3K Client. You do this once per version. Allow
+      microphone access when it asks.</p>
+    <p>On a Mac, <strong>File › Settings</strong> below is <strong>DV3K Client › Settings…</strong>.</p>
 
     <h2 id="thumbdv">2. Connect your ThumbDV</h2>
     <p>Follow the section for where your ThumbDV is plugged in:</p>
@@ -102,8 +113,11 @@ sudo apt install ./dv3kclient_*.deb</code></pre>
       </li>
     </ol>
     <p>DV3K Client sets the ThumbDV's latency timer to 1&nbsp;ms itself each time it connects. In
-      the rare case it can't, it shows a yellow warning above the tabs. Only then do you need the
-      <a href="#ftdi-latency-timer">udev rule below</a>.</p>
+      the rare case it can't, it shows a yellow warning at the top of the window. Only then do you
+      need the <a href="#ftdi-latency-timer">udev rule below</a>.</p>
+    <p><strong>On a Mac</strong> there's nothing to set up: skip step 1 and pick the ThumbDV in
+      <strong>DV3K Client › Settings… › Devices</strong>, where it shows up as
+      <code>/dev/cu.usbserial-…</code>. The app sets the latency timer itself.</p>
 
     <h3 id="thumbdv-ambeserver">B. ThumbDV on a Raspberry Pi running AMBEServer</h3>
     <p>The Pi runs PA7LIM's
@@ -226,15 +240,19 @@ sudo udevadm control --reload-rules</code></pre>
       <li><strong>Devices:</strong> your microphone and speaker (use the <strong>Test</strong>
         buttons to check them), and the ThumbDV from step 2.</li>
     </ul>
-    <p>Then:</p>
+    <p>Then pick the mode with the <strong>D-STAR / DMR / YSF</strong> switch at the top of the
+      sidebar, and:</p>
     <ul>
       <li><strong>D-Star:</strong> pick a reflector and module, and click
         <strong>Connect</strong>.</li>
-      <li><strong>DMR:</strong> pick the network, click <strong>Connect</strong>, then choose a
-        talkgroup.</li>
+      <li><strong>DMR:</strong> pick the network and a talkgroup, and click
+        <strong>Connect</strong>. On BrandMeister you hear the talkgroup straight away, and
+        picking another one while connected moves you there. On TGIF, key up once on a
+        talkgroup to join it.</li>
       <li><strong>YSF:</strong> pick a reflector and click <strong>Connect</strong> (on a reflector
         with rooms, set the DG-ID too, see <a href="#ysf">below</a>).</li>
       <li><strong>PTT to send</strong> (or the space bar) toggles transmit on and off.</li>
+      <li>The <strong>☆</strong> next to the picker adds it to your favourites.</li>
     </ul>
     <p>To hear yourself back, use the Parrot: on BrandMeister, tick <strong>Private
       call</strong> and call <code>9990</code>; on TGIF, make a group call to TG
@@ -266,8 +284,8 @@ sudo udevadm control --reload-rules</code></pre>
         reads <strong>Scanning</strong> while on) to listen to all of them. BrandMeister passes
         one call at a time, so calls don't overlap.</li>
       <li>PTT is off while scanning, so you never transmit on a talkgroup you didn't mean to.
-        To reply, press <strong>Scanning</strong> again: the talkgroup of the last call you
-        heard goes in the talkgroup box, ready for PTT.</li>
+        To reply, press <strong>Scanning</strong> again: you're subscribed to the talkgroup of the
+        last call you heard during the scan, ready for PTT.</li>
       <li>Double-clicking a call in Last Heard does the same for that call's talkgroup.</li>
     </ul>
 
@@ -285,7 +303,8 @@ sudo udevadm control --reload-rules</code></pre>
 
     <h2 id="help">Something not working?</h2>
     <ul>
-      <li>The log is at <code>~/.config/DV3000Client/dv3000client.log</code>
+      <li>The log is at <code>~/.config/DV3000Client/dv3000client.log</code>, or on a Mac
+        <code>~/Library/Logs/DV3K Client/dv3kclient.log</code>
         (<strong>Help › Log File Location</strong>).</li>
       <li>Choppy audio: check the <a href="#ftdi-latency-timer">latency timer</a>, and with
         AMBEServer, <a href="#wifi-powersave">Wi-Fi power saving</a> and
